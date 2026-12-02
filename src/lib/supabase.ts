@@ -12,6 +12,7 @@ export interface Domain {
   user_id: string | null;
   name: string;
   url: string;
+  alert_email?: string | null;
   enabled: boolean;
   check_interval_seconds: number;
   last_status: DomainStatus | null;
@@ -162,6 +163,7 @@ export interface SitePreview {
   favicon: string | null;
   html_snippet: string | null;
   status_code: number | null;
+  final_url?: string | null;
 }
 
 export interface DomainIntel {
@@ -218,6 +220,7 @@ export interface Profile {
   id: string;
   email: string;
   full_name: string | null;
+  alert_email?: string | null;
   role: UserRole;
   membership_status: MembershipStatus;
   paid_until: string | null;

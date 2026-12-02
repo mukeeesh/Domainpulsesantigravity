@@ -156,6 +156,7 @@ interface SitePreview {
   favicon: string | null;
   html_snippet: string | null;
   status_code: number | null;
+  final_url: string | null;
 }
 
 interface FetchRetryResult<T> {
@@ -904,7 +905,7 @@ async function fetchSslInfo(
   vtCert: Record<string, unknown> | null,
 ): Promise<{ ssl: SslInfo; source: ThreatSourceStatus }> {
   const checkedAt = new Date().toISOString();
-  const apiKey = Deno.env.get("APIVOID_API_KEY");
+  const apiKey = Deno.env.get("APIVOID_API_KEY")?.trim();
 
   if (apiKey) {
     const resp = await fetchJsonWithRetry<{
@@ -1146,6 +1147,7 @@ async function fetchSslInfo(
 
 interface ParkedResult {
   isParked: boolean;
+  isForSale: boolean;
   reason: string | null;
 }
 
@@ -1155,16 +1157,50 @@ const PARKING_REGISTRARS = [
   "shoppingads", "hugedomains", "huge domains", "domaincostclub", "namecheap",
 ];
 
+const FOR_SALE_CONTENT_MARKERS = [
+  "domain is for sale", "domain for sale", "buy this domain", "purchase this domain",
+  "this domain name is for sale", "is for sale at", "may be for sale",
+  "domain name is listed for sale", "make an offer on this domain",
+  "inquire about this domain", "get this domain", "own this domain",
+  "this domain is available for sale", "listed for sale",
+  "premium domain", "marketplace listing", "buy-it-now", "expired domains",
+  "expireddomains.com", "godaddy checkout", "afternic", "hugedomains",
+  "listing | ed.com",
+];
+
 const PARKING_CONTENT_MARKERS = [
-  "domain is for sale", "domain for sale", "buy this domain", "this domain is parked",
-  "this web page is parked", "domain parking", "purchase this domain", "this domain name is for sale",
-  "is for sale at", "may be for sale", "domain name is listed for sale",
+  ...FOR_SALE_CONTENT_MARKERS,
+  "this domain is parked", "this web page is parked", "domain parking",
+  "courtesy of godaddy", "related searches",
   "ap:\"parking\"", "parking-lander", "tdfs-binns",
+];
+
+const FOR_SALE_MARKETPLACE_HOSTS = [
+  "dan.com", "afternic.com", "sedo.com", "hugedomains.com", "atom.com",
+  "squadhelp.com", "undeveloped.com", "sav.com", "expireddomains.com",
+  "expireddomains.net", "forsale.godaddy.com", "brandbucket.com",
+  "brandpa.com", "alter.com", "domainagents.com",
+];
+
+const FOR_SALE_URL_PREFIXES = [
+  "dynadot.com/market", "godaddy.com/forsale", "godaddy.com/domainsearch",
+  "namecheap.com/domains/registration", "porkbun.com/market",
 ];
 
 const PARKING_NAME_SERVERS = [
   "sedoparking.com", "bodis.com", "above.com", "parklogic.com", "parkingcrew.net",
   "afternic.com", "dan.com", "namebrightdns.com", "hugedomainsdns.com",
+  "undeveloped.com", "parking.com", "dns-redirect.com", "redirhub.com",
+  "cashparking.com", "domainparking.com",
+];
+
+const FOR_SALE_NAME_SERVERS = [
+  "dan.com", "afternic.com", "hugedomainsdns.com", "sedoparking.com",
+  "namebrightdns.com", "undeveloped.com",
+];
+
+const FOR_SALE_TXT_MARKERS = [
+  "afternic-verification", "dan-verification", "sedo-domain-verification",
 ];
 
 function isSubdomainOf(host: string, parent: string): boolean {
@@ -1174,25 +1210,57 @@ function isSubdomainOf(host: string, parent: string): boolean {
 function detectParked(dns: DnsRecords, preview: SitePreview, whois: WhoisInfo): ParkedResult {
   const content = `${preview.title ?? ""} ${preview.description ?? ""} ${preview.og_title ?? ""} ${preview.og_description ?? ""} ${preview.html_snippet ?? ""}`.toLowerCase();
   const nsJoined = dns.NS.map((n) => n.toLowerCase()).join(" ");
+  const txtJoined = dns.TXT.map((t) => t.toLowerCase()).join(" ");
+  const finalUrlLower = (preview.final_url ?? "").toLowerCase();
+  const finalHost = (() => {
+    try {
+      return preview.final_url ? new URL(preview.final_url).hostname.toLowerCase() : "";
+    } catch {
+      return "";
+    }
+  })();
 
-  const contentMarker = PARKING_CONTENT_MARKERS.find((m) => content.includes(m));
-  const parkingNs = PARKING_NAME_SERVERS.find((ns) => nsJoined.includes(ns));
+  const forSaleMarker = FOR_SALE_CONTENT_MARKERS.find((m) => content.includes(m));
+  const contentMarker = forSaleMarker ?? PARKING_CONTENT_MARKERS.find((m) => content.includes(m));
+  const forSaleRedirect =
+    FOR_SALE_MARKETPLACE_HOSTS.find((h) => finalHost !== "" && isSubdomainOf(finalHost, h)) ??
+    FOR_SALE_URL_PREFIXES.find((p) => finalUrlLower.includes(p));
+  const forSaleNs = FOR_SALE_NAME_SERVERS.find((ns) => nsJoined.includes(ns));
+  const parkingNs = forSaleNs ?? PARKING_NAME_SERVERS.find((ns) => nsJoined.includes(ns));
+  const forSaleTxt = FOR_SALE_TXT_MARKERS.find((m) => txtJoined.includes(m));
 
   const looksLikeRealSite =
+    !forSaleMarker &&
+    !forSaleRedirect &&
+    !parkingNs &&
+    !(forSaleTxt && /\bfor sale\b/i.test(content)) &&
     preview.title !== null &&
     preview.title.length > 3 &&
-    !/parked|for sale|domain/i.test(preview.title) &&
+    !/parked|for sale|buy.*domain|domain.*sale|listing \| ed\.com|expireddomains|marketplace listing/i.test(preview.title) &&
     (preview.html_snippet?.length ?? 0) > 100;
 
   const parkingRegistrar = PARKING_REGISTRARS.some((r) => (whois.registrar ?? "").toLowerCase().includes(r));
 
+  let isForSale = Boolean(
+    forSaleMarker ||
+    forSaleRedirect ||
+    forSaleNs ||
+    (forSaleTxt && (parkingNs || preview.status_code === null || preview.title === null || /\bfor sale\b/i.test(content))),
+  );
   let reason: string | null = null;
   if (looksLikeRealSite) {
     reason = null;
+    isForSale = false;
+  } else if (forSaleRedirect) {
+    reason = `redirects to domain marketplace (${forSaleRedirect})`;
+    isForSale = true;
   } else if (contentMarker) {
     reason = `page says "${contentMarker}"`;
+  } else if (forSaleTxt && parkingNs) {
+    reason = `verified for sale via DNS TXT (${forSaleTxt}) with redirect/parking NS (${dns.NS.slice(0, 2).join(", ")})`;
+    isForSale = true;
   } else if (parkingNs) {
-    reason = `served by parking name servers (${dns.NS.slice(0, 2).join(", ")}) with no real site content`;
+    reason = `served by parking/marketplace name servers (${dns.NS.slice(0, 2).join(", ")})`;
   } else if (
     preview.status_code !== null && preview.status_code >= 200 && preview.status_code < 300 &&
     preview.title === null && (preview.html_snippet?.length ?? 0) < 100
@@ -1202,7 +1270,7 @@ function detectParked(dns: DnsRecords, preview: SitePreview, whois: WhoisInfo): 
     reason = `registered through a parking marketplace (${whois.registrar}) and the site is unreachable`;
   }
 
-  return { isParked: reason !== null, reason };
+  return { isParked: reason !== null, isForSale, reason };
 }
 
 interface ApiVoidParked {
@@ -1215,12 +1283,12 @@ interface ApiVoidParked {
 }
 
 async function apiVoidParkedCheck(domain: string, builtin: ParkedResult, dns: DnsRecords): Promise<ApiVoidParked> {
-  const apiKey = Deno.env.get("APIVOID_API_KEY");
+  const apiKey = Deno.env.get("APIVOID_API_KEY")?.trim();
   if (!apiKey) {
     return {
       isParked: builtin.isParked,
       isInactive: null,
-      isForSale: null,
+      isForSale: builtin.isForSale,
       dns: null,
       source: "builtin",
       error: null,
@@ -1229,6 +1297,7 @@ async function apiVoidParkedCheck(domain: string, builtin: ParkedResult, dns: Dn
 
   const resp = await fetchJsonWithRetry<{
     parked_domain?: boolean;
+    is_for_sale?: boolean;
     a_records_found?: boolean;
     ns_records_found?: boolean;
     mx_records_found?: boolean;
@@ -1247,7 +1316,7 @@ async function apiVoidParkedCheck(domain: string, builtin: ParkedResult, dns: Dn
     return {
       isParked: builtin.isParked,
       isInactive: null,
-      isForSale: null,
+      isForSale: builtin.isForSale,
       dns: null,
       source: "builtin",
       error: resp.error ?? "APIVoid parked check failed",
@@ -1255,10 +1324,12 @@ async function apiVoidParkedCheck(domain: string, builtin: ParkedResult, dns: Dn
   }
 
   const d = resp.data;
+  const apivoidParked = typeof d.parked_domain === "boolean" ? d.parked_domain : builtin.isParked;
+  const apivoidForSale = typeof d.is_for_sale === "boolean" ? d.is_for_sale : builtin.isForSale;
   return {
-    isParked: typeof d.parked_domain === "boolean" ? d.parked_domain : builtin.isParked,
+    isParked: apivoidParked || builtin.isParked,
     isInactive: typeof d.a_records_found === "boolean" ? !d.a_records_found : null,
-    isForSale: null,
+    isForSale: apivoidForSale || builtin.isForSale,
     dns: {
       A: dns.A,
       NS: dns.NS,
@@ -1438,7 +1509,7 @@ async function detectBrandAbuse(
 async function fetchSitePreview(domain: string, url: string): Promise<SitePreview> {
   const result: SitePreview = {
     title: null, description: null, og_title: null, og_description: null,
-    og_image: null, favicon: null, html_snippet: null, status_code: null,
+    og_image: null, favicon: null, html_snippet: null, status_code: null, final_url: null,
   };
 
   try {
@@ -1451,6 +1522,16 @@ async function fetchSitePreview(domain: string, url: string): Promise<SitePrevie
 
     result.status_code = resp.status;
     const html = await resp.text();
+    let finalUrl = resp.url || url;
+    const metaRefresh = html.match(/<meta\s+[^>]*http-equiv=["']refresh["'][^>]*content=["'][^"']*?url=([^"'\s>]+)/is);
+    if (metaRefresh?.[1]) {
+      try {
+        finalUrl = new URL(metaRefresh[1].trim(), finalUrl).toString();
+      } catch {
+        // Keep HTTP final URL if meta-refresh target isn't a valid URL
+      }
+    }
+    result.final_url = finalUrl;
 
     const titleMatch = html.match(/<title[^>]*>(.*?)<\/title>/is);
     result.title = titleMatch ? titleMatch[1].trim().slice(0, 200) : null;
@@ -1474,7 +1555,7 @@ async function fetchSitePreview(domain: string, url: string): Promise<SitePrevie
       .replace(/<[^>]+>/g, " ")
       .replace(/\s+/g, " ")
       .trim();
-    result.html_snippet = stripped.slice(0, 500);
+    result.html_snippet = stripped.slice(0, 1500);
   } catch (err) {
     result.html_snippet = `Failed to fetch site preview: ${err instanceof Error ? err.message : String(err)}`;
   }
@@ -1549,7 +1630,7 @@ Deno.serve(async (req: Request) => {
 
     const { data: domainRow, error: domainErr } = await supabase
       .from("domains")
-      .select("id, user_id, reputation_badge")
+      .select("id, user_id, reputation_badge, alert_email")
       .eq("id", domainId)
       .maybeSingle();
 
@@ -1561,7 +1642,7 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: "Domain not found" }, 404);
     }
 
-    const typedDomain = domainRow as { id: string; user_id: string | null; reputation_badge: string | null };
+    const typedDomain = domainRow as { id: string; user_id: string | null; reputation_badge: string | null; alert_email?: string | null };
     if (!isServiceCaller && typedDomain.user_id !== callerUserId) {
       const { data: profileRow } = await supabase
         .from("profiles")
@@ -1602,8 +1683,8 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    const vtKey = Deno.env.get("VIRUSTOTAL_API_KEY");
-    const apiVoidKey = Deno.env.get("APIVOID_API_KEY");
+    const vtKey = Deno.env.get("VIRUSTOTAL_API_KEY")?.trim();
+    const apiVoidKey = Deno.env.get("APIVOID_API_KEY")?.trim();
 
     // Primary parallel lookups
     const [rdapResult, dnsResult, vtResult, sitePreview] = await Promise.all([
@@ -1645,6 +1726,17 @@ Deno.serve(async (req: Request) => {
 
     const traceroute = buildTraceRoute(rawDomainName, dns);
     sources.push(ipRepResult.source, sslResult.source);
+    if (apiVoidKey) {
+      sources.push({
+        name: "APIVoid Parked Domain v2",
+        role: "Parked & for-sale detection",
+        status: parkedCheck.source === "apivoid" ? "ok" : "error",
+        detail: parkedCheck.source === "apivoid"
+          ? `Parked: ${parkedCheck.isParked ? "Yes" : "No"}`
+          : (parkedCheck.error ?? "APIVoid unavailable — built-in engine used"),
+        checked_at: new Date().toISOString(),
+      });
+    }
 
     const sslInfo = sslResult.ssl;
 
@@ -1652,14 +1744,16 @@ Deno.serve(async (req: Request) => {
       sitePreview.status_code !== null &&
       sitePreview.status_code >= 200 &&
       sitePreview.status_code < 300 &&
-      builtinParked.reason === null;
+      builtinParked.reason === null &&
+      parkedCheck.source !== "apivoid";
     const finalParked = healthy200 ? false : (parkedCheck.isParked ?? builtinParked.isParked);
+    const finalForSale = Boolean(parkedCheck.isForSale || builtinParked.isForSale);
     const parkedReason = healthy200
       ? null
-      : finalParked
-      ? (parkedCheck.source === "apivoid"
-        ? `APIVoid parked-domain check${parkedCheck.isForSale ? " — listed for sale" : parkedCheck.isInactive ? " — inactive" : ""}`
-        : builtinParked.reason)
+      : finalParked || finalForSale
+      ? (parkedCheck.source === "apivoid" && !builtinParked.reason
+        ? `APIVoid parked-domain check${finalForSale ? " — listed for sale" : parkedCheck.isInactive ? " — inactive" : ""}`
+        : builtinParked.reason ?? `APIVoid parked-domain check${finalForSale ? " — listed for sale" : ""}`)
       : null;
 
     const nowIso = new Date().toISOString();
@@ -1717,7 +1811,54 @@ Deno.serve(async (req: Request) => {
               evidence: a.evidence,
             })));
           if (alertError) console.error("Alert insert error:", alertError);
-          else abuseAlerts = newAlerts;
+          else {
+            abuseAlerts = newAlerts;
+            const resendKey = Deno.env.get("RESEND_API_KEY");
+            if (resendKey) {
+              let recipient = typedDomain.alert_email?.trim() || null;
+              if (!recipient && typedDomain.user_id) {
+                const { data: ownerProf } = await supabase
+                  .from("profiles")
+                  .select("alert_email, email")
+                  .eq("id", typedDomain.user_id)
+                  .maybeSingle();
+                const p = ownerProf as { alert_email?: string | null; email?: string | null } | null;
+                recipient = p?.alert_email?.trim() || p?.email?.trim() || null;
+              }
+              if (recipient) {
+                try {
+                  const from = Deno.env.get("RESEND_FROM_EMAIL") ?? "Domain Monitor <onboarding@resend.dev>";
+                  const itemsHtml = newAlerts
+                    .slice(0, 10)
+                    .map((a) => `<li><strong>${a.matched_domain}</strong> (${a.abuse_type}, ${a.risk_severity})</li>`)
+                    .join("");
+                  const mailResp = await fetch("https://api.resend.com/emails", {
+                    method: "POST",
+                    headers: { Authorization: `Bearer ${resendKey}`, "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      from,
+                      to: [recipient],
+                      subject: `[Brand Abuse] ${newAlerts.length} new finding${newAlerts.length === 1 ? "" : "s"} for ${rawDomainName}`,
+                      html: `<div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px">
+                        <h2 style="color:#0f172a">Brand abuse alert: ${rawDomainName}</h2>
+                        <p style="color:#334155;font-size:14px">New lookalike or impersonation findings detected in your console:</p>
+                        <ul style="color:#334155;font-size:13px">${itemsHtml}</ul>
+                      </div>`,
+                    }),
+                    signal: AbortSignal.timeout(8000),
+                  });
+                  await supabase.from("email_alerts").insert({
+                    user_id: typedDomain.user_id,
+                    domain_id: domainId,
+                    domain_name: rawDomainName,
+                    alert_type: "brand_abuse",
+                    sent_ok: mailResp.ok,
+                    error: mailResp.ok ? null : `Email API error ${mailResp.status}`,
+                  });
+                } catch { /* best-effort notification */ }
+              }
+            }
+          }
         }
       } catch (abuseErr) {
         console.error("Brand abuse persistence error:", abuseErr);
@@ -1726,7 +1867,7 @@ Deno.serve(async (req: Request) => {
 
     // Update domain metadata (parked status, reputation badge, SSL expiry)
     const domainUpdate: Record<string, unknown> = {
-      is_parked: finalParked,
+      is_parked: finalParked || finalForSale,
       parked_reason: parkedReason,
       parked_checked_at: nowIso,
       reputation_badge: reputationBadge,
@@ -1743,9 +1884,9 @@ Deno.serve(async (req: Request) => {
 
     const parkedIntel = {
       source: parkedCheck.source,
-      is_parked: parkedCheck.isParked,
+      is_parked: finalParked,
       is_inactive: parkedCheck.isInactive,
-      is_for_sale: parkedCheck.isForSale,
+      is_for_sale: finalForSale,
       dns: parkedCheck.dns,
       reason: parkedReason,
       error: parkedCheck.error,

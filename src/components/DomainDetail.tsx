@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { X, Trash2, ExternalLink, Clock, Server, ShieldCheck, Activity, Ban, Bug, Loader2, RefreshCw, Download, FileSpreadsheet, FileText as FileTextIcon } from 'lucide-react';
+import { X, Trash2, ExternalLink, Clock, Server, ShieldCheck, Activity, Ban, Bug, Loader2, RefreshCw, FileSpreadsheet, FileText as FileTextIcon, ShieldOff, Tag, Mail, CheckCircle2, AlertCircle } from 'lucide-react';
 import type { Domain, Check, CveFinding, DomainIntel } from '@/lib/supabase';
-import { fetchDomainChecks, fetchCveFindings, scanCves, fetchDomainIntel, lookupDomainIntel } from '@/lib/api';
+import { fetchDomainChecks, fetchCveFindings, scanCves, fetchDomainIntel, lookupDomainIntel, updateDomainAlertEmail, getAlertEmail, sendTestAlertEmail, userFacingError } from '@/lib/api';
 import { buildCveRows, rowsToCsv, rowsToXlsx, downloadFile } from '@/lib/cveExport';
 import { DomainIntelPanel } from '@/components/DomainIntelPanel';
 import { ReputationBadgeBadge, ReputationReportModal } from '@/components/ReputationBadge';
@@ -14,9 +14,10 @@ interface DomainDetailProps {
   onClose: () => void;
   onDelete: (id: string) => void;
   onIntelUpdated?: (domainId: string, intel: DomainIntel) => void;
+  onDomainUpdated?: (domain: Domain) => void;
 }
 
-export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated }: DomainDetailProps) {
+export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDomainUpdated }: DomainDetailProps) {
   const [checks, setChecks] = useState<Check[]>([]);
   const [loading, setLoading] = useState(true);
   const [cves, setCves] = useState<CveFinding[]>([]);
@@ -27,7 +28,62 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated }: Doma
   const [repScanning, setRepScanning] = useState(false);
   const [repScanError, setRepScanError] = useState<string | null>(null);
   const [showRepModal, setShowRepModal] = useState(false);
-  const { timeZone } = useApp();
+  const [domainEmailDraft, setDomainEmailDraft] = useState(domain.alert_email ?? '');
+  const [consoleAlertEmail, setConsoleAlertEmail] = useState<string | null>(null);
+  const [emailSaving, setEmailSaving] = useState(false);
+  const [emailSaved, setEmailSaved] = useState(false);
+  const [emailDirty, setEmailDirty] = useState(false);
+  const [emailAck, setEmailAck] = useState<{ ok: boolean; text: string } | null>(null);
+  const { timeZone, profile } = useApp();
+
+  useEffect(() => {
+    setDomainEmailDraft(domain.alert_email ?? '');
+    setEmailDirty(false);
+    setEmailAck(null);
+  }, [domain.id, domain.alert_email]);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const email = await getAlertEmail();
+        if (active) setConsoleAlertEmail(email);
+      } catch { /* ignore */ }
+    })();
+    return () => { active = false; };
+  }, [domain.id]);
+
+  const handleSaveDomainEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = domainEmailDraft.trim();
+    if (trimmed && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      setEmailAck({ ok: false, text: 'Enter a valid alert email address.' });
+      return;
+    }
+    setEmailSaving(true);
+    setEmailAck(null);
+    try {
+      const updated = await updateDomainAlertEmail(domain.id, trimmed || null);
+      onDomainUpdated?.(updated);
+      setEmailSaved(true);
+      setEmailDirty(false);
+      setTimeout(() => setEmailSaved(false), 2000);
+      if (trimmed) {
+        const test = await sendTestAlertEmail({ email: trimmed, domainId: domain.id });
+        setEmailAck(
+          test.sent
+            ? { ok: true, text: `Saved and confirmation sent to ${test.recipient ?? trimmed}.` }
+            : { ok: false, text: `Saved for ${domain.name}, but confirmation delivery failed: ${test.error ?? 'unknown reason'}` },
+        );
+      } else {
+        setEmailAck({ ok: true, text: `Cleared custom email — ${domain.name} now uses your console default.` });
+      }
+    } catch (err) {
+      setEmailAck({ ok: false, text: userFacingError(err, err instanceof Error ? err.message : 'Failed to save domain alert email.') });
+    } finally {
+      setEmailSaving(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -55,6 +111,10 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated }: Doma
   };
 
   const headerBadge = deriveReputationBadge(headerIntel, domain.reputation_badge, repScanning);
+  const headerParked = headerIntel?.parked_check?.is_parked === true || (domain.is_parked === true && headerIntel?.parked_check?.is_parked !== false);
+  const headerForSale =
+    headerIntel?.parked_check?.is_for_sale === true ||
+    /for sale|marketplace|dan\.com|afternic|sedo|hugedomains/i.test(headerIntel?.parked_check?.reason ?? domain.parked_reason ?? '');
 
   useEffect(() => {
     let active = true;
@@ -150,6 +210,18 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated }: Doma
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="break-all text-lg font-semibold text-white">{domain.name}</h2>
                 <ReputationBadgeBadge badge={headerBadge} size="sm" onClick={() => setShowRepModal(true)} />
+                {headerParked && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-warning-700 dark:text-warning-400 ring-1 ring-warning-500/30">
+                    <ShieldOff className="h-3 w-3" />
+                    Parked
+                  </span>
+                )}
+                {headerForSale && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-indigo-700 dark:text-indigo-300 ring-1 ring-indigo-500/30">
+                    <Tag className="h-3 w-3" />
+                    On Sale
+                  </span>
+                )}
               </div>
               <a
                 href={domain.url}
@@ -225,6 +297,54 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated }: Doma
               }
             />
           </div>
+
+          {/* Domain-specific alert email */}
+          <form onSubmit={handleSaveDomainEmail} className="mt-5 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+                <Mail className="h-3.5 w-3.5 text-primary-400" />
+                Domain Alert Email
+              </div>
+              <span className="text-[11px] text-slate-500">
+                {domain.alert_email
+                  ? `Custom override: ${domain.alert_email}`
+                  : `Fallback: ${consoleAlertEmail || profile?.email || 'account email'}`}
+              </span>
+            </div>
+            <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+              <input
+                type="email"
+                value={domainEmailDraft}
+                onChange={(e) => { setDomainEmailDraft(e.target.value); setEmailDirty(true); }}
+                placeholder={consoleAlertEmail || profile?.email || 'alerts@yourcompany.com'}
+                aria-label="Domain Alert Email"
+                className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none transition-colors focus:border-primary-500"
+              />
+              <button
+                type="submit"
+                disabled={emailSaving || !emailDirty}
+                className="rounded-lg bg-primary-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {emailSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : emailSaved ? 'Saved' : domainEmailDraft.trim() ? 'Save & Confirm' : 'Use Default'}
+              </button>
+            </div>
+            {emailAck && (
+              <div
+                role="status"
+                className={`mt-2 flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs ${
+                  emailAck.ok
+                    ? 'border-accent-500/30 bg-accent-500/10 text-accent-300'
+                    : 'border-warning-500/30 bg-warning-500/10 text-warning-300'
+                }`}
+              >
+                {emailAck.ok ? <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" /> : <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
+                <span className="break-words">{emailAck.text}</span>
+              </div>
+            )}
+            <p className="mt-1.5 text-[11px] text-slate-500">
+              Uptime transitions and brand abuse findings for {domain.name} go here. Leave blank to use your console alert email.
+            </p>
+          </form>
 
           <div className="mt-6">
             <div className="mb-3 flex items-center justify-between">

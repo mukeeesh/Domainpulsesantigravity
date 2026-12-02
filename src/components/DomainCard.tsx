@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { MoreVertical, Clock, Zap, ShieldCheck, ExternalLink, Building2, Calendar, ShieldAlert, ChevronDown, ChevronUp, Loader2, RefreshCw, ShieldOff, Ban, X } from 'lucide-react';
+import { MoreVertical, Clock, Zap, ShieldCheck, ExternalLink, Building2, Calendar, ShieldAlert, ChevronDown, ChevronUp, Loader2, RefreshCw, ShieldOff, Ban, X, Tag } from 'lucide-react';
 import type { Domain, DomainIntel } from '@/lib/supabase';
 import { fetchDomainIntel, lookupDomainIntel } from '@/lib/api';
 import { formatRelativeTime, formatResponseTime, formatSSLExpiry, formatTimestampShort } from '@/lib/format';
@@ -102,12 +102,17 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
   };
 
   const is403 = domain.last_status_code === 403;
-  // A flagged parked domain stays parked even if the parking page answers 200 —
+  const parkedInfo = intel?.parked_check;
+  const parkedReasonText = parkedInfo?.reason ?? domain.parked_reason;
+  const showForSale =
+    parkedInfo?.is_for_sale === true ||
+    /for sale|marketplace|dan\.com|afternic|sedo|hugedomains/i.test(parkedReasonText ?? '');
+  // A flagged parked/for-sale domain stays flagged even if the page answers HTTP 200 —
   // parking servers happily serve HTTP 200 for "this domain is for sale" pages.
-  const showParked = domain.is_parked === true;
+  const showParked = parkedInfo?.is_parked === true || (domain.is_parked === true && parkedInfo?.is_parked !== false);
 
-  const statusConfig = showParked
-    ? { dot: 'bg-warning-500', glow: 'shadow-warning-500/50', label: 'Parked', text: 'text-warning-400', bg: 'bg-warning-500/10' }
+  const statusConfig = showParked || showForSale
+    ? { dot: 'bg-warning-500', glow: 'shadow-warning-500/50', label: showForSale && !showParked ? 'On Sale' : 'Parked', text: 'text-warning-400', bg: 'bg-warning-500/10' }
     : domain.last_status === 'up'
     ? { dot: 'bg-accent-500', glow: 'shadow-accent-500/50', label: 'Operational', text: 'text-accent-400', bg: 'bg-accent-500/10' }
     : domain.last_status === 'down'
@@ -146,13 +151,41 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
             )}
           </div>
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
               <h3 className="break-words font-semibold leading-snug text-white" title={domain.name}>{domain.name}</h3>
               <ReputationBadgeBadge
                 badge={repBadge}
                 size="sm"
                 onClick={() => setShowRepModal(true)}
               />
+              {showParked && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowParkedModal(true);
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-warning-700 dark:text-warning-400 ring-1 ring-warning-500/30 transition-transform hover:scale-105"
+                  title="Parked domain — click for details"
+                >
+                  <ShieldOff className="h-3 w-3 shrink-0" />
+                  <span>Parked</span>
+                </button>
+              )}
+              {showForSale && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowParkedModal(true);
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-indigo-700 dark:text-indigo-300 ring-1 ring-indigo-500/30 transition-transform hover:scale-105"
+                  title="Domain is listed for sale — click for details"
+                >
+                  <Tag className="h-3 w-3 shrink-0" />
+                  <span>On Sale</span>
+                </button>
+              )}
             </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-slate-500">
               <span className={statusConfig.text}>{statusConfig.label}</span>
@@ -212,21 +245,8 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
         </div>
       </div>
 
-      {(showParked || !domain.enabled || is403) && (
+      {(!domain.enabled || is403) && (
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          {showParked && (
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                setShowParkedModal(true);
-              }}
-              className="inline-flex items-center gap-1 rounded-md bg-warning-500/15 px-2 py-0.5 text-xs font-bold tracking-wide text-warning-400 ring-1 ring-warning-500/30 transition-colors hover:bg-warning-500/25"
-              title="Click for parked domain details"
-            >
-              <ShieldOff className="h-3 w-3" />
-              PARKED
-            </button>
-          )}
           {is403 && (
             <div
               className="inline-flex items-center gap-1 rounded-md bg-error-500/15 px-2 py-0.5 text-xs font-bold tracking-wide text-error-400 ring-1 ring-error-500/30"
@@ -450,27 +470,38 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
 
       {showParkedModal && typeof document !== 'undefined' && createPortal(
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm animate-fade-in"
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
           onClick={(e) => {
             e.stopPropagation();
             setShowParkedModal(false);
           }}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl animate-slide-up"
+            className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between">
               <div className="flex items-center gap-3">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-warning-500/15 ring-1 ring-warning-500/30">
-                  <ShieldOff className="h-5 w-5 text-warning-400" />
+                <div className={`flex h-10 w-10 items-center justify-center rounded-xl ring-1 ${
+                  showForSale
+                    ? 'bg-indigo-500/15 ring-indigo-500/30'
+                    : 'bg-warning-500/15 ring-warning-500/30'
+                }`}>
+                  {showForSale ? <Tag className="h-5 w-5 text-indigo-400" /> : <ShieldOff className="h-5 w-5 text-warning-400" />}
                 </div>
                 <div>
-                  <h3 className="text-lg font-semibold text-white">Parked Domain</h3>
+                  <h3 className="text-lg font-semibold text-white">
+                    {showParked && showForSale
+                      ? 'Parked & On Sale'
+                      : showForSale
+                      ? 'Domain On Sale'
+                      : 'Parked Domain'}
+                  </h3>
                   <p className="font-mono text-sm text-slate-400">{domain.name}</p>
                 </div>
               </div>
               <button
+                type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   setShowParkedModal(false);
@@ -484,16 +515,34 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
             <div className="mt-4 rounded-lg border border-warning-500/20 bg-warning-500/5 p-3">
               <p className="text-xs font-semibold text-warning-400">Why it was flagged</p>
               <p className="mt-1.5 text-sm leading-relaxed text-slate-300">
-                {domain.parked_reason ?? 'Detected as a parked domain based on registrar, DNS, or page-content signals.'}
+                {parkedReasonText ?? 'Detected as a parked or for-sale domain based on registrar, DNS, or page-content signals.'}
               </p>
             </div>
 
             <div className="mt-4 space-y-2 text-sm">
               <div className="flex items-center justify-between">
+                <span className="text-slate-400">Parked</span>
+                <span className={showParked ? 'font-medium text-warning-400' : 'text-slate-200'}>
+                  {showParked ? 'Yes' : 'No'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">On Sale</span>
+                <span className={showForSale ? 'font-medium text-indigo-400' : 'text-slate-200'}>
+                  {showForSale ? 'Yes' : 'No'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Source</span>
+                <span className="text-slate-200">
+                  {parkedInfo?.source === 'apivoid' ? 'APIVoid Parked Domain v2' : 'Built-in engine'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
                 <span className="text-slate-400">Detected</span>
                 <span className="text-slate-200">
-                  {domain.parked_checked_at
-                    ? formatTimestampShort(domain.parked_checked_at, timeZone)
+                  {(parkedInfo?.checked_at ?? domain.parked_checked_at)
+                    ? formatTimestampShort(parkedInfo?.checked_at ?? domain.parked_checked_at, timeZone)
                     : '—'}
                 </span>
               </div>
@@ -510,6 +559,10 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
                 </span>
               </div>
             </div>
+
+            {parkedInfo?.error && (
+              <p className="mt-3 text-xs text-warning-400">{parkedInfo.error} — built-in engine used</p>
+            )}
 
             <div className="mt-5 flex items-center justify-between gap-3">
               <a

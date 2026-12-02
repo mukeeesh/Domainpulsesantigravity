@@ -1,15 +1,22 @@
 import { supabase, type Domain, type DomainIntel, type BrandAbuseAlert, type CveFinding, type BrandKeyword, type BrandWatchDomain, type BrandWatchRun, type SupportTicket, type TicketMessage, type TicketPriority, type TicketStatus, type EmailAlert, type FounderProfile, type Profile, type MembershipStatus } from '@/lib/supabase';
-import { normalizeUrl, extractDomainName } from '@/lib/format';
+import { normalizeUrl, normalizeDomainName } from '@/lib/format';
 
 export function userFacingError(error: unknown, fallback = 'Something went wrong. Please try again.'): string {
   const value = error as { message?: unknown; code?: unknown } | null;
   const message = typeof value?.message === 'string' ? value.message : '';
   const code = typeof value?.code === 'string' ? value.code : '';
   const lower = message.toLowerCase();
-  if (code === '23505' || lower.includes('duplicate') || lower.includes('unique')) return 'This domain is already being monitored.';
+  if (
+    code === '23505' ||
+    lower.includes('domains_user_name_ci_unique_idx') ||
+    lower.includes('already monitoring this domain')
+  ) {
+    return 'You are already monitoring this domain in your account.';
+  }
+  if (lower.includes('duplicate') || lower.includes('unique')) return 'This record already exists.';
   if (lower.includes('row-level security') || lower.includes('permission denied')) return 'You can only manage domains in your own account. Please sign in again and retry.';
   if (lower.includes('valid email')) return 'Enter a valid email address.';
-  return fallback;
+  return message || fallback;
 }
 
 export async function signUpWithPolicy(email: string, password: string, fullName: string): Promise<void> {
@@ -32,7 +39,17 @@ export async function signUpWithPolicy(email: string, password: string, fullName
   }
 }
 
-export async function addDomain(rawUrl: string): Promise<Domain> {
+function normalizeOptionalEmail(rawEmail?: string | null): string | null {
+  const trimmed = rawEmail?.trim().toLowerCase() ?? '';
+  if (!trimmed) return null;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+    throw new Error('Enter a valid alert email address.');
+  }
+  return trimmed;
+}
+
+export async function addDomain(rawUrl: string, alertEmail?: string | null): Promise<Domain> {
+  const normalizedAlertEmail = normalizeOptionalEmail(alertEmail);
   const trimmed = rawUrl.trim();
   const url = normalizeUrl(trimmed);
   let parsed: URL;
@@ -44,7 +61,7 @@ export async function addDomain(rawUrl: string): Promise<Domain> {
   if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
     throw new Error('Enter a valid HTTP or HTTPS domain URL.');
   }
-  const name = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  const name = parsed.hostname.trim().toLowerCase().replace(/^www\./, '');
   if (!name || !name.includes('.') || !/^[a-z0-9.-]+$/.test(name) || name.startsWith('.') || name.endsWith('.') || name.includes('..')) {
     throw new Error('Enter a valid domain such as example.com.');
   }
@@ -52,14 +69,44 @@ export async function addDomain(rawUrl: string): Promise<Domain> {
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) throw new Error('Please sign in before adding a domain.');
 
+  // User-scoped duplicate check (never relies on global domain existence)
+  const { data: existing, error: existingErr } = await supabase
+    .from('domains')
+    .select('id')
+    .eq('user_id', user.id)
+    .eq('name', name)
+    .limit(1)
+    .maybeSingle();
+
+  if (existingErr) throw existingErr;
+  if (existing) {
+    throw new Error(`You are already monitoring ${name} in your account (${user.email ?? 'current user'}).`);
+  }
+
+  const insertPayload: { name: string; url: string; alert_email?: string | null } = {
+    name,
+    url: parsed.toString(),
+  };
+  if (normalizedAlertEmail !== null) {
+    insertPayload.alert_email = normalizedAlertEmail;
+  }
+
   const { data, error } = await supabase
     .from('domains')
-    .insert({ name, url: parsed.toString() })
+    .insert(insertPayload)
     .select()
     .maybeSingle();
 
-  if (error) throw error;
+  if (error) {
+    if (error.code === '23505') {
+      throw new Error(`You are already monitoring ${name} in your account (${user.email ?? 'current user'}).`);
+    }
+    throw error;
+  }
   if (!data) throw new Error('The domain could not be saved. Please try again.');
+  if (data.user_id && data.user_id !== user.id) {
+    throw new Error('Domain ownership verification failed.');
+  }
   return data as Domain;
 }
 
@@ -76,8 +123,12 @@ export async function addDomainsBulk(rawUrls: string[]): Promise<BulkAddResult> 
     const trimmed = raw.trim();
     if (!trimmed) continue;
     const url = normalizeUrl(trimmed);
-    const name = extractDomainName(url);
-    if (seen.has(name)) continue;
+    const name = normalizeDomainName(url);
+    if (!name) continue;
+    if (seen.has(name)) {
+      result.failed.push({ name, error: 'Duplicate domain in this submission.' });
+      continue;
+    }
     seen.add(name);
 
     try {
@@ -96,15 +147,33 @@ export async function deleteDomain(id: string): Promise<void> {
   if (error) throw error;
 }
 
+export async function updateDomainAlertEmail(domainId: string, alertEmail: string | null): Promise<Domain> {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) throw new Error('Please sign in again to update alert settings.');
+  const normalized = normalizeOptionalEmail(alertEmail);
+  const { data, error } = await supabase
+    .from('domains')
+    .update({ alert_email: normalized })
+    .eq('id', domainId)
+    .eq('user_id', user.id)
+    .select()
+    .single();
+  if (error) throw error;
+  return data as Domain;
+}
+
 export async function toggleDomain(id: string, enabled: boolean): Promise<void> {
   const { error } = await supabase.from('domains').update({ enabled }).eq('id', id);
   if (error) throw error;
 }
 
 export async function fetchDomains(): Promise<Domain[]> {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return [];
   const { data, error } = await supabase
     .from('domains')
     .select('*')
+    .eq('user_id', user.id)
     .order('created_at', { ascending: false });
   if (error) throw error;
   return (data ?? []) as Domain[];
@@ -155,11 +224,12 @@ async function parseEdgeError(response: Response, fallbackPrefix: string): Promi
   return detail ? `${fallbackPrefix} (${response.status}): ${detail}` : `${fallbackPrefix} (${response.status})`;
 }
 
-export async function runChecks(): Promise<{ checked: number; up: number; down: number }> {
+export async function runChecks(domainId?: string): Promise<{ checked: number; up: number; down: number }> {
   const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/check-domains`;
   const response = await fetch(url, {
     method: 'POST',
-    headers: await getEdgeFunctionHeaders(false),
+    headers: await getEdgeFunctionHeaders(true),
+    body: JSON.stringify(domainId ? { domain_id: domainId } : {}),
     signal: AbortSignal.timeout(45000),
   });
   if (!response.ok) {
@@ -396,19 +466,25 @@ export async function fetchBrandAbuseAlerts(domainId: string): Promise<BrandAbus
 }
 
 export async function getAlertEmail(): Promise<string | null> {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return null;
   const { data, error } = await supabase
-    .from('app_settings')
-    .select('email')
-    .eq('id', 'alert_email')
+    .from('profiles')
+    .select('alert_email')
+    .eq('id', user.id)
     .maybeSingle();
   if (error) throw error;
-  return (data as { email: string | null } | null)?.email ?? null;
+  return (data as { alert_email: string | null } | null)?.alert_email ?? null;
 }
 
 export async function setAlertEmail(email: string | null): Promise<void> {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) throw new Error('Please sign in again to save alert settings.');
+  const normalized = normalizeOptionalEmail(email);
   const { error } = await supabase
-    .from('app_settings')
-    .upsert({ id: 'alert_email', email, updated_at: new Date().toISOString() }, { onConflict: 'id' });
+    .from('profiles')
+    .update({ alert_email: normalized, updated_at: new Date().toISOString() })
+    .eq('id', user.id);
   if (error) throw error;
 }
 
@@ -418,11 +494,15 @@ export interface EmailTestResult {
   error: string | null;
 }
 
-export async function sendTestAlertEmail(): Promise<EmailTestResult> {
+export async function sendTestAlertEmail(options?: { email?: string | null; domainId?: string }): Promise<EmailTestResult> {
   const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/email-test`;
   const response = await fetch(url, {
     method: 'POST',
     headers: await getEdgeFunctionHeaders(true),
+    body: JSON.stringify({
+      ...(options?.email ? { email: options.email } : {}),
+      ...(options?.domainId ? { domain_id: options.domainId } : {}),
+    }),
     signal: AbortSignal.timeout(20000),
   });
   if (!response.ok) {

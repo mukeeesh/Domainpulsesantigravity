@@ -107,18 +107,36 @@ export function getUptimePercentage(checks: { status: string }[]): number {
   return Math.round((upCount / checks.length) * 100);
 }
 
+export function normalizeDomainName(input: string): string {
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  try {
+    const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const u = new URL(withScheme);
+    return u.hostname.trim().toLowerCase().replace(/^www\./, '');
+  } catch {
+    return trimmed
+      .replace(/^https?:\/\//i, '')
+      .split('/')[0]
+      .split(':')[0]
+      .trim()
+      .toLowerCase()
+      .replace(/^www\./, '');
+  }
+}
+
 export function normalizeUrl(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return trimmed;
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    return parsed.toString();
+  } catch {
+    return withScheme.toLowerCase();
+  }
 }
 
 export function extractDomainName(url: string): string {
-  try {
-    const u = new URL(url);
-    return u.hostname.replace(/^www\./, '');
-  } catch {
-    return url.replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
-  }
+  return normalizeDomainName(url);
 }

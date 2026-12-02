@@ -10,6 +10,7 @@ interface DomainRow {
   id: string;
   name: string;
   url: string;
+  alert_email?: string | null;
   enabled: boolean;
   user_id: string | null;
   last_status: string | null;
@@ -53,18 +54,19 @@ async function sendTransitionAlert(
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") as string,
   );
 
-  // Recipient: the domain owner's signup email, falling back to the saved
-  // alert-email setting.
-  let recipient: string | null = null;
-  if (domain.user_id) {
+  // Recipient priority: per-domain alert_email -> user's console alert_email ->
+  // user's signup email. Global app_settings is only used for legacy ownerless domains.
+  let recipient: string | null = domain.alert_email?.trim() || null;
+  if (!recipient && domain.user_id) {
     const { data: profile } = await admin
       .from("profiles")
-      .select("email")
+      .select("alert_email, email")
       .eq("id", domain.user_id)
       .maybeSingle();
-    recipient = (profile as { email: string | null } | null)?.email ?? null;
+    const typedProfile = profile as { alert_email?: string | null; email?: string | null } | null;
+    recipient = typedProfile?.alert_email?.trim() || typedProfile?.email?.trim() || null;
   }
-  if (!recipient) {
+  if (!recipient && !domain.user_id) {
     const { data: setting } = await admin
       .from("app_settings")
       .select("email")
@@ -73,7 +75,7 @@ async function sendTransitionAlert(
     recipient = (setting as { email: string | null } | null)?.email ?? null;
   }
   if (!recipient) {
-    await log(false, "No recipient (domain owner has no profile email and no alert email saved)");
+    await log(false, "No recipient configured for this domain or user");
     return;
   }
 
@@ -145,10 +147,44 @@ Deno.serve(async (req: Request) => {
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") as string;
     const supabase = createClient(supabaseUrl, serviceRoleKey);
 
-    const { data: domains, error: fetchError } = await supabase
+    let reqBody: { domain_id?: string; trigger?: string } = {};
+    try {
+      const raw = await req.text();
+      if (raw) reqBody = JSON.parse(raw) as { domain_id?: string; trigger?: string };
+    } catch { /* empty body is allowed */ }
+
+    // Scope manual UI runs to the authenticated caller's own domains;
+    // scheduled pg_cron runs (anon/service token) check all enabled domains.
+    const authHeader = req.headers.get("Authorization") ?? "";
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    let scopedUserId: string | null = null;
+    if (token && token !== serviceRoleKey) {
+      const { data: userData } = await supabase.auth.getUser(token);
+      if (userData?.user) {
+        scopedUserId = userData.user.id;
+      }
+    }
+
+    if (!scopedUserId && token !== serviceRoleKey && reqBody.trigger !== "cron") {
+      return new Response(
+        JSON.stringify({ error: "Authentication required" }),
+        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
+    let query = supabase
       .from("domains")
-      .select("id, name, url, enabled, user_id, last_status")
+      .select("id, name, url, alert_email, enabled, user_id, last_status")
       .eq("enabled", true);
+
+    if (scopedUserId) {
+      query = query.eq("user_id", scopedUserId);
+    }
+    if (typeof reqBody.domain_id === "string" && reqBody.domain_id.trim()) {
+      query = query.eq("id", reqBody.domain_id.trim());
+    }
+
+    const { data: domains, error: fetchError } = await query;
 
     if (fetchError) throw fetchError;
 

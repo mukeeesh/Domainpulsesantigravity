@@ -701,7 +701,7 @@ function BrandAbuseTab({ domain }: { domain: Domain }) {
       setEmailSaved(true);
       setTimeout(() => setEmailSaved(false), 2000);
       if (trimmed) {
-        const test = await sendTestAlertEmail();
+        const test = await sendTestAlertEmail({ email: trimmed, domainId: domain.id });
         setEmailAck(
           test.sent
             ? { ok: true, text: `Confirmation email sent to ${test.recipient ?? trimmed} — check the inbox to verify delivery works.` }

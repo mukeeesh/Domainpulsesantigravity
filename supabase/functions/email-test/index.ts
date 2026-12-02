@@ -24,16 +24,62 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    const authHeader = req.headers.get("Authorization") ?? "";
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!token) {
+      return new Response(
+        JSON.stringify({ sent: false, error: "Please sign in again to test your alert email." }),
+        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
+
     const admin = createClient(
       Deno.env.get("SUPABASE_URL") as string,
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") as string,
     );
-    const { data: setting } = await admin
-      .from("app_settings")
-      .select("email")
-      .eq("id", "alert_email")
+    const { data: userData, error: authErr } = await admin.auth.getUser(token);
+    const user = userData?.user ?? null;
+    if (authErr || !user) {
+      return new Response(
+        JSON.stringify({ sent: false, error: "Invalid session. Please sign in again." }),
+        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
+
+    let reqBody: { email?: unknown; domain_id?: unknown } = {};
+    try {
+      const raw = await req.text();
+      if (raw) reqBody = JSON.parse(raw) as { email?: unknown; domain_id?: unknown };
+    } catch { /* empty body allowed */ }
+
+    const domainId = typeof reqBody.domain_id === "string" && reqBody.domain_id.trim()
+      ? reqBody.domain_id.trim()
+      : null;
+    const requestedEmail = typeof reqBody.email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(reqBody.email.trim())
+      ? reqBody.email.trim().toLowerCase()
+      : null;
+
+    let domainName: string | null = null;
+    let domainAlertEmail: string | null = null;
+    if (domainId) {
+      const { data: domRow } = await admin
+        .from("domains")
+        .select("name, alert_email")
+        .eq("id", domainId)
+        .eq("user_id", user.id)
+        .maybeSingle();
+      domainName = (domRow as { name?: string; alert_email?: string | null } | null)?.name ?? null;
+      domainAlertEmail = (domRow as { name?: string; alert_email?: string | null } | null)?.alert_email ?? null;
+    }
+
+    const { data: profileRow } = await admin
+      .from("profiles")
+      .select("alert_email")
+      .eq("id", user.id)
       .maybeSingle();
-    const recipient = (setting as { email: string | null } | null)?.email;
+    const profileAlertEmail = (profileRow as { alert_email?: string | null } | null)?.alert_email ?? null;
+
+    const recipient = requestedEmail || domainAlertEmail || profileAlertEmail;
 
     if (!recipient) {
       return new Response(
@@ -42,21 +88,27 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    const scopeLabel = domainName
+      ? `<strong>${domainName}</strong>`
+      : "your monitored domains in this console";
+
     const resp = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { Authorization: `Bearer ${resendKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({
         from: Deno.env.get("RESEND_FROM_EMAIL") ?? "Domain Monitor <onboarding@resend.dev>",
         to: [recipient],
-        subject: "Alert email confirmed — Domain Monitor",
+        subject: domainName
+          ? `Alert email confirmed for ${domainName} — Domain Monitor`
+          : "Alert email confirmed — Domain Monitor",
         html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px">
           <h2 style="color:#0f172a">Alert email confirmed</h2>
           <p style="color:#334155;font-size:14px;line-height:1.6">
-            Brand abuse alerts and high-risk brand watch findings for your monitored
-            domains will be sent to <strong>${recipient}</strong>.
+            Uptime alerts and brand abuse findings for ${scopeLabel}
+            will be sent to <strong>${recipient}</strong>.
           </p>
           <p style="color:#64748b;font-size:12px">
-            You received this because the address was saved in your Domain Monitor settings.
+            You received this because the address was saved in your Domain Monitor console.
           </p>
         </div>`,
       }),

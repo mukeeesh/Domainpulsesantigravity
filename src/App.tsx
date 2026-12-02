@@ -66,7 +66,7 @@ export default function App() {
   const effectiveRoute: Route = route.page === 'admin' && !isAdmin ? { page: 'dashboard' } : route;
 
   return (
-    <Shell route={effectiveRoute} setRoute={setRoute} isAdmin={isAdmin} profile={profile} signOut={signOut} />
+    <Shell key={session.user.id} route={effectiveRoute} setRoute={setRoute} isAdmin={isAdmin} profile={profile} signOut={signOut} />
   );
 }
 
@@ -80,6 +80,26 @@ interface ShellProps {
 
 function Shell({ route, setRoute, isAdmin, profile, signOut }: ShellProps) {
   const [accountOpen, setAccountOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!accountOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(e.target as Node)) {
+        setAccountOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAccountOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [accountOpen]);
+
   const nav = (r: Route['page']) => {
     window.location.hash = r === 'dashboard' ? '' : r;
     setRoute({ page: r } as Route);
@@ -89,7 +109,7 @@ function Shell({ route, setRoute, isAdmin, profile, signOut }: ShellProps) {
   return (
     <div className="dark:bg-slate-950 dark:text-slate-100 flex min-h-screen flex-col bg-slate-100 text-slate-900">
       <header className="dark:border-slate-800 dark:bg-slate-900/80 sticky top-0 z-40 border-b border-slate-200 bg-white/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3 sm:px-6">
+        <div className="flex w-full items-center justify-between px-4 py-3 sm:px-6">
           <button onClick={() => nav('dashboard')} className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary-600/20 ring-1 ring-primary-500/30">
               <Radar className="h-5 w-5 text-primary-500" />
@@ -104,9 +124,13 @@ function Shell({ route, setRoute, isAdmin, profile, signOut }: ShellProps) {
               <NavBtn active={route.page === 'admin'} onClick={() => nav('admin')} icon={<Shield className="h-3.5 w-3.5" />}>Admin</NavBtn>
             )}
           </nav>
-          <div className="relative">
+          <div ref={accountMenuRef} className="relative flex justify-end">
             <button
+              type="button"
               onClick={() => setAccountOpen((v) => !v)}
+              aria-label="User Profile"
+              aria-expanded={accountOpen}
+              title={profile?.email ?? undefined}
               className="flex items-center gap-2 rounded-lg border dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-300 border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-600 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <span className="hidden max-w-[140px] truncate sm:inline">{profile?.full_name || profile?.email || 'Account'}</span>
@@ -114,8 +138,6 @@ function Shell({ route, setRoute, isAdmin, profile, signOut }: ShellProps) {
               <ChevronDown className="h-3.5 w-3.5" />
             </button>
             {accountOpen && (
-              <>
-                <div className="fixed inset-0 z-40" onClick={() => setAccountOpen(false)} />
                 <div className="absolute right-0 top-11 z-50 w-56 rounded-xl border dark:border-slate-700 dark:bg-slate-900 border-slate-200 bg-white py-1 shadow-2xl">
                   <div className="border-b dark:border-slate-800 border-slate-200 px-3 py-2">
                     <p className="truncate text-sm font-semibold dark:text-white text-slate-900">{profile?.full_name || 'Account'}</p>
@@ -140,7 +162,6 @@ function Shell({ route, setRoute, isAdmin, profile, signOut }: ShellProps) {
                     <LogOut className="h-3.5 w-3.5" /> Sign out
                   </button>
                 </div>
-              </>
             )}
           </div>
         </div>
@@ -195,7 +216,7 @@ function Dashboard() {
   const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
   // Guards against duplicate concurrent scans (toolbar Run Check Now / bulk refresh)
   const scanInFlightRef = useRef(false);
-  const { theme, toggleTheme, timeZone, setTimeZoneId } = useApp();
+  const { theme, toggleTheme, timeZone, setTimeZoneId, profile } = useApp();
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [tzOpen, setTzOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -219,10 +240,11 @@ function Dashboard() {
   const handleSaveSettingsEmail = async () => {
     const trimmed = settingsEmailDraft.trim();
     if (trimmed && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
-      setError('Enter a valid alert email address');
+      setSettingsEmailAck({ ok: false, text: 'Enter a valid alert email address.' });
       return;
     }
     setSettingsEmailSaving(true);
+    setSettingsEmailAck(null);
     setError(null);
     try {
       await setAlertEmail(trimmed || null);
@@ -230,17 +252,19 @@ function Dashboard() {
       setSettingsEmailDirty(false);
       setTimeout(() => setSettingsEmailSaved(false), 2000);
       if (trimmed) {
-        const test = await sendTestAlertEmail();
+        const test = await sendTestAlertEmail({ email: trimmed });
         setSettingsEmailAck(
           test.sent
             ? { ok: true, text: `Confirmation email sent to ${test.recipient ?? trimmed}.` }
             : { ok: false, text: `Saved, but delivery failed: ${test.error ?? 'unknown reason'}` },
         );
       } else {
-        setSettingsEmailAck(null);
+        setSettingsEmailAck({ ok: true, text: 'Console alert email cleared — using your account email.' });
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save alert email');
+      const msg = err instanceof Error ? err.message : 'Failed to save alert email';
+      setSettingsEmailAck({ ok: false, text: msg });
+      setError(msg);
     } finally {
       setSettingsEmailSaving(false);
     }
@@ -354,7 +378,7 @@ function Dashboard() {
     setError(null);
     try {
       await lookupDomainIntel(domain, { force: true });
-      await runChecks();
+      await runChecks(domain.id);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Refresh failed');
@@ -372,7 +396,7 @@ function Dashboard() {
           ...d,
           reputation_badge: intel.reputation_badge ?? d.reputation_badge,
           ssl_expires_at: intel.ssl_info?.valid_to ?? d.ssl_expires_at,
-          is_parked: intel.parked_check?.is_parked ?? d.is_parked,
+          is_parked: (intel.parked_check?.is_parked || intel.parked_check?.is_for_sale) ?? d.is_parked,
           parked_reason: intel.parked_check?.reason ?? d.parked_reason,
           parked_checked_at: intel.parked_check?.checked_at ?? d.parked_checked_at,
         };
@@ -384,7 +408,7 @@ function Dashboard() {
         ...prev,
         reputation_badge: intel.reputation_badge ?? prev.reputation_badge,
         ssl_expires_at: intel.ssl_info?.valid_to ?? prev.ssl_expires_at,
-        is_parked: intel.parked_check?.is_parked ?? prev.is_parked,
+        is_parked: (intel.parked_check?.is_parked || intel.parked_check?.is_for_sale) ?? prev.is_parked,
         parked_reason: intel.parked_check?.reason ?? prev.parked_reason,
         parked_checked_at: intel.parked_check?.checked_at ?? prev.parked_checked_at,
       };
@@ -652,6 +676,13 @@ function Dashboard() {
             </div>
 
             <div className="flex items-center gap-2">
+              <button
+                onClick={() => setShowAdd(true)}
+                className="flex items-center gap-2 rounded-xl bg-primary-600 px-3 py-2 text-sm font-semibold text-white transition-colors hover:bg-primary-700 md:hidden"
+              >
+                <Plus className="h-4 w-4" />
+                Add
+              </button>
               {/* Timezone picker */}
               <div className="relative">
                 <button
@@ -714,13 +745,13 @@ function Dashboard() {
                       </div>
 
                       {/* Alert email */}
-                      <div className="mb-1 text-xs font-medium dark:text-slate-400 text-slate-500">Brand abuse alerts</div>
+                      <div className="mb-1 text-xs font-medium dark:text-slate-400 text-slate-500">Console alert email</div>
                       <div className="flex gap-2">
                         <input
                           type="email"
                           value={settingsEmailDraft}
                           onChange={(e) => { setSettingsEmailDraft(e.target.value); setSettingsEmailDirty(true); }}
-                          placeholder="security@yourcompany.com"
+                          placeholder={profile?.email || 'alerts@yourcompany.com'}
                           className="min-w-0 flex-1 rounded-lg border dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:placeholder-slate-600 border-slate-300 bg-slate-50 text-slate-900 placeholder-slate-400 px-2.5 py-2 text-xs outline-none transition-colors focus:border-primary-500"
                         />
                         <button
@@ -745,7 +776,7 @@ function Dashboard() {
                         </div>
                       )}
                       <p className="mt-1.5 text-xs dark:text-slate-600 text-slate-400">
-                        Where brand abuse alert emails are sent.
+                        Where uptime & brand abuse alerts for your domains are sent by default.
                       </p>
 
                       <div className="mt-3 border-t dark:border-slate-800 border-slate-200 pt-3">
@@ -760,13 +791,6 @@ function Dashboard() {
                   </>
                 )}
               </div>
-              <button
-                onClick={() => setShowAdd(true)}
-                className="flex items-center gap-2 rounded-xl bg-primary-600 px-3 py-2 text-sm font-semibold text-white transition-colors hover:bg-primary-700 md:hidden"
-              >
-                <Plus className="h-4 w-4" />
-                Add
-              </button>
             </div>
           </header>
 
@@ -1020,6 +1044,10 @@ function Dashboard() {
           onClose={() => setSelected(null)}
           onDelete={handleDelete}
           onIntelUpdated={handleIntelUpdated}
+          onDomainUpdated={(updated) => {
+            setDomains((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+            setSelected((prev) => (prev && prev.id === updated.id ? updated : prev));
+          }}
         />
       )}
     </div>
