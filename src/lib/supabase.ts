@@ -1,0 +1,379 @@
+import { createClient } from '@supabase/supabase-js';
+
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string;
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
+
+export const supabase = createClient(supabaseUrl, supabaseAnonKey);
+
+export type DomainStatus = 'up' | 'down' | 'unknown';
+
+export interface Domain {
+  id: string;
+  user_id: string | null;
+  name: string;
+  url: string;
+  enabled: boolean;
+  check_interval_seconds: number;
+  last_status: DomainStatus | null;
+  last_response_time_ms: number | null;
+  last_status_code: number | null;
+  last_checked_at: string | null;
+  ssl_expires_at: string | null;
+  is_parked: boolean | null;
+  parked_reason: string | null;
+  parked_checked_at: string | null;
+  reputation_badge: 'CLEAN' | 'MALICIOUS' | 'SUSPICIOUS' | 'UNKNOWN' | null;
+  created_at: string;
+}
+
+export interface Check {
+  id: string;
+  domain_id: string;
+  status: DomainStatus;
+  status_code: number | null;
+  response_time_ms: number | null;
+  error: string | null;
+  checked_at: string;
+}
+
+export interface DomainWithChecks extends Domain {
+  checks: Check[];
+}
+
+export interface WhoisInfo {
+  registrar: string | null;
+  registration_date: string | null;
+  expiry_date: string | null;
+  updated_date: string | null;
+  status: string[];
+  name_servers: string[];
+  registrant_country: string | null;
+}
+
+export interface DnsRecords {
+  A: string[];
+  AAAA: string[];
+  MX: Array<{ priority: number; host: string }>;
+  NS: string[];
+  TXT: string[];
+  CNAME: string | null;
+  SOA: { mname: string; rname: string; serial: number; refresh: number; retry: number; expire: number; minimum: number } | null;
+}
+
+export interface NetworkWhois {
+  ip: string | null;
+  asn: string | null;
+  organization: string | null;
+  cidr: string | null;
+  country: string | null;
+  city: string | null;
+  region: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  registry: string | null;
+}
+
+export interface ServiceScanResult {
+  port: number;
+  protocol: string;
+  state: string;
+  service: string;
+}
+
+export interface TraceHop {
+  hop: number;
+  host: string;
+  ip: string;
+  rtt: number | null;
+}
+
+export interface EngineFinding {
+  engine: string;
+  category: string;
+  result: string;
+}
+
+export interface Reputation {
+  reputation: number | null;
+  malicious: number;
+  suspicious: number;
+  harmless: number;
+  undetected: number;
+  total_engines: number;
+  last_analysis_date: string | null;
+  categories: string[];
+  source?: string;
+  status?: 'verified' | 'not_found' | 'unavailable' | 'error';
+  http_status?: number | null;
+  flagged_engines?: EngineFinding[];
+  malware_indicators?: string[];
+  phishing_indicators?: string[];
+  error: string | null;
+}
+
+export interface IpReputation {
+  ip: string | null;
+  reputation: number | null;
+  malicious: number;
+  suspicious: number;
+  harmless: number;
+  undetected: number;
+  total_engines: number;
+  as_owner: string | null;
+  country: string | null;
+  source: string | null;
+  status: 'verified' | 'not_found' | 'unavailable' | 'error';
+  last_analysis_date: string | null;
+  error: string | null;
+}
+
+export interface ThreatSourceStatus {
+  name: string;
+  role: string;
+  status: 'ok' | 'not_found' | 'unavailable' | 'error';
+  detail: string | null;
+  checked_at: string;
+}
+
+export interface ThreatIntelSummary {
+  risk_classification: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL' | 'UNKNOWN';
+  reputation_badge: ReputationBadge;
+  ip_reputation: IpReputation;
+  malware_associations: {
+    status: 'none_detected' | 'detected' | 'unavailable';
+    detected: boolean | null;
+    indicators: string[];
+  };
+  phishing_indicators: {
+    status: 'none_detected' | 'detected' | 'unavailable';
+    detected: boolean | null;
+    indicators: string[];
+  };
+  sources: ThreatSourceStatus[];
+  last_updated: string;
+}
+
+export interface SitePreview {
+  title: string | null;
+  description: string | null;
+  og_title: string | null;
+  og_description: string | null;
+  og_image: string | null;
+  favicon: string | null;
+  html_snippet: string | null;
+  status_code: number | null;
+}
+
+export interface DomainIntel {
+  id: string;
+  domain_id: string;
+  domain_name: string;
+  user_id: string | null;
+  whois: WhoisInfo | null;
+  dns_records: DnsRecords | null;
+  network_whois: NetworkWhois | null;
+  service_scan: ServiceScanResult[] | null;
+  traceroute: TraceHop[] | null;
+  reputation: Reputation | null;
+  site_preview: SitePreview | null;
+  parked_check: ParkedCheck | null;
+  ssl_info?: SslIntel | null;
+  threat_intel?: ThreatIntelSummary | null;
+  reputation_badge?: ReputationBadge;
+  cached?: boolean;
+  error: string | null;
+  updated_at: string;
+}
+
+export interface SslIntel {
+  status: 'VALID' | 'EXPIRED' | 'INVALID' | 'UNAVAILABLE';
+  found: boolean;
+  source: 'apivoid' | 'crtsh' | 'virustotal';
+  cert_type: string | null;
+  issuer: { common_name: string | null; organization: string | null; country: string | null } | null;
+  subject: { common_name: string | null; organization: string | null; country: string | null } | null;
+  valid_from: string | null;
+  valid_to: string | null;
+  days_left: number | null;
+  name_match: boolean | null;
+  self_signed: boolean | null;
+  expired: boolean | null;
+  revoked: boolean | null;
+  blacklisted: boolean | null;
+  alternative_names: string[] | null;
+  key_algorithm: string | null;
+  key_size: number | null;
+  signature_type: string | null;
+  fingerprint_sha256: string | null;
+  error: string | null;
+  checked_at: string;
+}
+
+export type ReputationBadge = 'CLEAN' | 'MALICIOUS' | 'SUSPICIOUS' | 'UNKNOWN';
+
+export type UserRole = 'admin' | 'customer';
+export type MembershipStatus = 'FREE' | 'PAID' | 'EXPIRED';
+
+export interface Profile {
+  id: string;
+  email: string;
+  full_name: string | null;
+  role: UserRole;
+  membership_status: MembershipStatus;
+  paid_until: string | null;
+  verified_by_admin: boolean;
+  verified_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type TicketStatus = 'OPEN' | 'IN PROGRESS' | 'RESOLVED' | 'CLOSED';
+export type TicketPriority = 'low' | 'medium' | 'high' | 'urgent';
+
+export interface SupportTicket {
+  id: string;
+  ticket_id: string;
+  user_id: string;
+  subject: string;
+  category: string;
+  priority: TicketPriority;
+  description: string;
+  attachment_url: string | null;
+  status: TicketStatus;
+  admin_response: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TicketMessage {
+  id: string;
+  ticket_id: string;
+  user_id: string;
+  is_admin: boolean;
+  body: string;
+  created_at: string;
+}
+
+export interface EmailAlert {
+  id: string;
+  user_id: string | null;
+  domain_id: string | null;
+  domain_name: string | null;
+  alert_type: string;
+  previous_status: string | null;
+  new_status: string | null;
+  sent_ok: boolean;
+  error: string | null;
+  created_at: string;
+}
+
+export interface FounderProfile {
+  id: number;
+  full_name: string;
+  title: string;
+  bio: string;
+  photo_url: string | null;
+  skills: string[];
+  focus_areas: string[];
+  email: string | null;
+  updated_at: string;
+}
+
+export type AbuseType = 'typosquatting' | 'keyword' | 'impersonation' | 'homoglyph';
+export type RiskSeverity = 'low' | 'medium' | 'high' | 'critical';
+
+export interface BrandAbuseEvidence {
+  edit_distance?: number | null;
+  keyword?: string | null;
+  page_title?: string | null;
+  registrar?: string | null;
+  registration_date?: string | null;
+  content_snippet?: string | null;
+  morningstar_referenced?: boolean;
+  [key: string]: unknown;
+}
+
+export interface BrandAbuseAlert {
+  id: string;
+  domain_id: string;
+  matched_domain: string;
+  abuse_type: AbuseType;
+  risk_severity: RiskSeverity;
+  evidence: BrandAbuseEvidence | null;
+  email_sent: boolean;
+  email_error: string | null;
+  detected_at: string;
+}
+
+export interface CveFinding {
+  id: string;
+  domain_id: string;
+  cve_id: string;
+  description: string | null;
+  cvss_score: number | null;
+  severity: string | null;
+  published_date: string | null;
+  last_modified_date: string | null;
+  source_identifier: string | null;
+  reference_links: string[] | null;
+  scanned_at: string;
+}
+
+export interface ParkedCheck {
+  source: 'apivoid' | 'builtin';
+  is_parked: boolean | null;
+  is_inactive: boolean | null;
+  is_for_sale: boolean | null;
+  dns: { A: string[]; NS: string[]; MX: string[]; TXT: string[] } | null;
+  reason: string | null;
+  error: string | null;
+  checked_at: string;
+}
+
+
+export interface BrandKeyword {
+  id: string;
+  keyword: string;
+  active: boolean;
+  created_at: string;
+}
+
+export interface BrandWatchWhois {
+  registrar: string | null;
+  registration_date: string | null;
+  expiry_date: string | null;
+  status: string[];
+  name_servers: string[];
+}
+
+export interface BrandWatchDomain {
+  id: string;
+  domain: string;
+  matched_keyword: string;
+  discovered_via: string;
+  classification: 'likely-legitimate' | 'suspicious' | 'unknown';
+  abuse_type: string | null;
+  risk_severity: 'low' | 'medium' | 'high' | 'critical';
+  whois: BrandWatchWhois | null;
+  evidence: {
+    edit_distance?: number;
+    certificate_issuer?: string | null;
+    certificate_not_before?: string | null;
+    source?: string;
+  } | null;
+  investigation_status: 'new' | 'investigating' | 'whitelisted' | 'resolved';
+  email_sent: boolean;
+  email_error: string | null;
+  first_seen: string;
+  last_seen: string;
+}
+
+export interface BrandWatchRun {
+  id: string;
+  started_at: string;
+  finished_at: string | null;
+  domains_scanned: number;
+  new_findings: number;
+  status: string;
+  error: string | null;
+}

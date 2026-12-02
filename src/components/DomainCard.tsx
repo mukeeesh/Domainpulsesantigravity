@@ -1,0 +1,540 @@
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { MoreVertical, Clock, Zap, ShieldCheck, ExternalLink, Building2, Calendar, ShieldAlert, ChevronDown, ChevronUp, Loader2, RefreshCw, ShieldOff, Ban, X } from 'lucide-react';
+import type { Domain, DomainIntel } from '@/lib/supabase';
+import { fetchDomainIntel, lookupDomainIntel } from '@/lib/api';
+import { formatRelativeTime, formatResponseTime, formatSSLExpiry, formatTimestampShort } from '@/lib/format';
+import { useApp } from '@/lib/theme';
+import { ReputationBadgeBadge, ReputationReportModal } from './ReputationBadge';
+import { deriveReputationBadge } from '@/lib/reputation';
+
+interface DomainCardProps {
+  domain: Domain;
+  onClick: () => void;
+  onToggle: (id: string, enabled: boolean) => void;
+  onRefresh?: (domain: Domain) => Promise<void>;
+  onIntelUpdated?: (domainId: string, intel: DomainIntel) => void;
+  selected?: boolean;
+  onCheck?: (id: string, checked: boolean) => void;
+}
+
+export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdated, selected = false, onCheck }: DomainCardProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [showParkedModal, setShowParkedModal] = useState(false);
+  const [showRepModal, setShowRepModal] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [intel, setIntel] = useState<DomainIntel | null>(null);
+  const [intelLoading, setIntelLoading] = useState(false);
+  const [intelError, setIntelError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const autoLoadedRef = useRef(false);
+  const domainRef = useRef(domain);
+  domainRef.current = domain;
+  const ssl = formatSSLExpiry(domain.ssl_expires_at);
+  const { timeZone } = useApp();
+
+  useEffect(() => {
+    let active = true;
+    setIntelError(null);
+    (async () => {
+      const target = domainRef.current;
+      try {
+        const data = await fetchDomainIntel(target.id);
+        if (!active) return;
+        setIntel(data);
+
+        // Auto-load intelligence only for newly added domains (created within last 60s)
+        // so dashboard loads don't burst external API rate limits across all unscanned cards.
+        const createdMs = new Date(target.created_at).getTime();
+        const isNewlyAdded = !Number.isNaN(createdMs) && Date.now() - createdMs < 60_000;
+        if (!data && isNewlyAdded && !autoLoadedRef.current) {
+          setIntelLoading(true);
+          try {
+            const fresh = await lookupDomainIntel(target);
+            autoLoadedRef.current = true;
+            if (active) {
+              setIntel(fresh);
+              onIntelUpdated?.(target.id, fresh);
+            }
+          } catch (err) {
+            if (active) setIntelError(err instanceof Error ? err.message : 'Intelligence scan failed');
+          } finally {
+            if (active) setIntelLoading(false);
+          }
+        }
+      } catch {
+        /* card shows Load domain info fallback */
+      }
+    })();
+    return () => { active = false; };
+  }, [domain.id, domain.reputation_badge, domain.parked_checked_at, onIntelUpdated]);
+
+  const executeIntelLookup = async (force = true) => {
+    setIntelLoading(true);
+    setIntelError(null);
+    try {
+      const data = await lookupDomainIntel(domain, { force });
+      setIntel(data);
+      onIntelUpdated?.(domain.id, data);
+    } catch (err) {
+      setIntelError(err instanceof Error ? err.message : 'Intelligence scan failed');
+    } finally {
+      setIntelLoading(false);
+    }
+  };
+
+  const runIntelLookup = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    await executeIntelLookup(true);
+  };
+
+  const repBadge = deriveReputationBadge(intel, domain.reputation_badge, intelLoading || refreshing);
+
+  const handleRefresh = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!onRefresh) return;
+    setRefreshing(true);
+    try {
+      await onRefresh(domain);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const is403 = domain.last_status_code === 403;
+  // A flagged parked domain stays parked even if the parking page answers 200 —
+  // parking servers happily serve HTTP 200 for "this domain is for sale" pages.
+  const showParked = domain.is_parked === true;
+
+  const statusConfig = showParked
+    ? { dot: 'bg-warning-500', glow: 'shadow-warning-500/50', label: 'Parked', text: 'text-warning-400', bg: 'bg-warning-500/10' }
+    : domain.last_status === 'up'
+    ? { dot: 'bg-accent-500', glow: 'shadow-accent-500/50', label: 'Operational', text: 'text-accent-400', bg: 'bg-accent-500/10' }
+    : domain.last_status === 'down'
+    ? { dot: 'bg-error-500', glow: 'shadow-error-500/50', label: 'Offline', text: 'text-error-400', bg: 'bg-error-500/10' }
+    : { dot: 'bg-slate-500', glow: '', label: 'Pending', text: 'text-slate-400', bg: 'bg-slate-500/10' };
+
+  const whois = intel?.whois;
+  const rep = intel?.reputation;
+  const isMalicious = rep && rep.malicious > 0;
+
+  return (
+    <div
+      onClick={onClick}
+      className={`group relative cursor-pointer overflow-hidden rounded-2xl border bg-slate-900/50 p-5 backdrop-blur-sm transition-all hover:bg-slate-900/80 ${
+        selected ? 'border-primary-500 ring-1 ring-primary-500/40' : 'border-slate-800 hover:border-slate-700'
+      }`}
+    >
+      {onCheck && (
+        <div className="absolute left-3 top-3 z-10" onClick={(e) => e.stopPropagation()}>
+          <input
+            type="checkbox"
+            checked={selected}
+            onChange={(e) => onCheck(domain.id, e.target.checked)}
+            onClick={(e) => e.stopPropagation()}
+            className="h-4 w-4 cursor-pointer rounded border-slate-600 bg-slate-800 accent-primary-600"
+            aria-label={`Select ${domain.name}`}
+          />
+        </div>
+      )}
+      <div className="flex items-start justify-between gap-2">
+        <div className={`flex min-w-0 flex-1 items-start gap-2.5 ${onCheck ? 'pl-6' : ''}`}>
+          <div className="relative mt-1.5 shrink-0">
+            <div className={`h-3 w-3 rounded-full ${statusConfig.dot} ${domain.last_status === 'down' ? 'animate-pulse-ring' : ''}`} />
+            {domain.last_status === 'up' && (
+              <div className={`absolute inset-0 h-3 w-3 rounded-full ${statusConfig.dot} opacity-40 blur-sm`} />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <h3 className="break-words font-semibold leading-snug text-white" title={domain.name}>{domain.name}</h3>
+              <ReputationBadgeBadge
+                badge={repBadge}
+                size="sm"
+                onClick={() => setShowRepModal(true)}
+              />
+            </div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-slate-500">
+              <span className={statusConfig.text}>{statusConfig.label}</span>
+              {domain.last_status_code && (
+                <span className={is403 ? 'font-medium text-error-400' : 'text-slate-600'}>· HTTP {domain.last_status_code}</span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="relative flex shrink-0 items-center gap-1">
+          {onRefresh && (
+            <button
+              onClick={handleRefresh}
+              disabled={refreshing}
+              title="Refresh this domain's checks and intelligence"
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-800 hover:text-slate-300 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+            </button>
+          )}
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenuOpen((v) => !v);
+            }}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-800 hover:text-slate-300"
+          >
+            <MoreVertical className="h-4 w-4" />
+          </button>
+          {menuOpen && (
+            <>
+              <div className="fixed inset-0 z-10" onClick={(e) => { e.stopPropagation(); setMenuOpen(false); }} />
+              <div className="absolute right-0 top-9 z-20 w-40 rounded-lg border border-slate-700 bg-slate-900 py-1 shadow-xl">
+                <a
+                  href={domain.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex items-center gap-2 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" /> Visit site
+                </a>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggle(domain.id, !domain.enabled);
+                    setMenuOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800"
+                >
+                  {domain.enabled ? 'Pause monitoring' : 'Resume monitoring'}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {(showParked || !domain.enabled || is403) && (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {showParked && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowParkedModal(true);
+              }}
+              className="inline-flex items-center gap-1 rounded-md bg-warning-500/15 px-2 py-0.5 text-xs font-bold tracking-wide text-warning-400 ring-1 ring-warning-500/30 transition-colors hover:bg-warning-500/25"
+              title="Click for parked domain details"
+            >
+              <ShieldOff className="h-3 w-3" />
+              PARKED
+            </button>
+          )}
+          {is403 && (
+            <div
+              className="inline-flex items-center gap-1 rounded-md bg-error-500/15 px-2 py-0.5 text-xs font-bold tracking-wide text-error-400 ring-1 ring-error-500/30"
+              title={domain.last_status === 'up' ? 'HTTP 403 – Forbidden: the site is live but blocks automated access' : 'HTTP 403 – Forbidden'}
+            >
+              <Ban className="h-3 w-3" />
+              HTTP 403 – Forbidden
+            </div>
+          )}
+          {!domain.enabled && (
+            <div className="inline-flex rounded-md bg-slate-500/10 px-2 py-0.5 text-xs font-medium text-slate-400">
+              Paused
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="mt-4 grid grid-cols-3 gap-3">
+        <div className="rounded-lg bg-slate-950/40 p-3">
+          <div className="flex items-center gap-1 text-xs text-slate-500">
+            <Zap className="h-3 w-3" />
+            <span>Response</span>
+          </div>
+          <p className="mt-1 text-sm font-medium text-white tabular-nums">
+            {formatResponseTime(domain.last_response_time_ms)}
+          </p>
+        </div>
+        <div className="rounded-lg bg-slate-950/40 p-3">
+          <div className="flex items-center gap-1 text-xs text-slate-500">
+            <Clock className="h-3 w-3" />
+            <span>Last check</span>
+          </div>
+          <p className="mt-1 text-sm font-medium text-white">
+            {formatRelativeTime(domain.last_checked_at)}
+          </p>
+        </div>
+        <div className="rounded-lg bg-slate-950/40 p-3">
+          <div className="flex items-center gap-1 text-xs text-slate-500">
+            <ShieldCheck className="h-3 w-3" />
+            <span>SSL</span>
+          </div>
+          <p
+            className={`mt-1 text-sm font-medium tabular-nums ${
+              ssl.status === 'ok'
+                ? 'text-accent-400'
+                : ssl.status === 'warning'
+                ? 'text-warning-400'
+                : ssl.status === 'expired'
+                ? 'text-error-400'
+                : 'text-slate-400'
+            }`}
+          >
+            {ssl.label}
+          </p>
+        </div>
+      </div>
+
+      {/* Compact WHOIS + reputation strip */}
+      <div className="mt-3 border-t border-slate-800/50 pt-3">
+        {!intel && !intelLoading && !intelError && (
+          <button
+            type="button"
+            onClick={runIntelLookup}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-800/50 py-2 text-xs font-medium text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-200"
+          >
+            <Building2 className="h-3.5 w-3.5" />
+            Load domain info
+          </button>
+        )}
+        {intelError && !intelLoading && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-error-500/20 bg-error-500/10 px-3 py-2 text-xs text-error-400">
+            <span className="truncate" title={intelError}>Intel scan failed: {intelError}</span>
+            <button type="button" onClick={runIntelLookup} className="shrink-0 font-semibold hover:underline">Retry</button>
+          </div>
+        )}
+        {intelLoading && (
+          <div className="flex items-center justify-center gap-1.5 py-2 text-xs text-slate-500">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            Gathering intelligence...
+          </div>
+        )}
+        {intel && !intelLoading && (
+          <>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="flex items-center gap-1.5 text-slate-400">
+                <Building2 className="h-3 w-3 shrink-0 text-slate-500" />
+                <span className="truncate" title={whois?.registrar ?? undefined}>
+                  {whois?.registrar ?? 'Unknown registrar'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 text-slate-400">
+                <Calendar className="h-3 w-3 shrink-0 text-slate-500" />
+                <span>
+                  {whois?.registration_date
+                    ? `Reg: ${formatTimestampShort(whois.registration_date, timeZone)}`
+                    : 'Reg date unknown'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 text-slate-400">
+                <Calendar className="h-3 w-3 shrink-0 text-slate-500" />
+                <span>
+                  {whois?.expiry_date
+                    ? `Exp: ${formatTimestampShort(whois.expiry_date, timeZone)}`
+                    : 'Expiry unknown'}
+                </span>
+              </div>
+              {rep && (
+                <div className={`flex items-center gap-1.5 font-medium ${
+                  rep.error || rep.total_engines <= 0
+                    ? 'text-slate-400'
+                    : isMalicious
+                    ? 'text-error-400'
+                    : rep.suspicious > 0 || (rep.reputation !== null && rep.reputation < 0)
+                    ? 'text-warning-400'
+                    : 'text-accent-400'
+                }`}>
+                  <ShieldAlert className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    {rep.error || rep.total_engines <= 0
+                      ? 'Reputation N/A'
+                      : isMalicious
+                      ? `${rep.malicious} flag${rep.malicious === 1 ? '' : 's'}`
+                      : `Rep: ${rep.reputation ?? '—'}`}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <button
+              onClick={(e) => { e.stopPropagation(); setExpanded((v) => !v); }}
+              className="mt-2 flex w-full items-center justify-center gap-1 text-xs font-medium text-slate-500 transition-colors hover:text-slate-300"
+            >
+              {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              {expanded ? 'Hide details' : 'Show full intelligence'}
+            </button>
+
+            {expanded && (
+              <div className="mt-3 space-y-2 rounded-lg bg-slate-950/40 p-3">
+                {/* DNS quick view */}
+                {intel.dns_records && (
+                  <div>
+                    <div className="text-xs font-semibold text-slate-400 mb-1">DNS A Records</div>
+                    {intel.dns_records.A.length > 0 ? (
+                      intel.dns_records.A.map((ip, i) => (
+                        <div key={i} className="font-mono text-xs text-slate-300">{ip}</div>
+                      ))
+                    ) : <div className="text-xs text-slate-600">None</div>}
+                  </div>
+                )}
+                {/* Network whois quick view */}
+                {intel.network_whois && (
+                  <div>
+                    <div className="text-xs font-semibold text-slate-400 mb-1">Network</div>
+                    <div className="text-xs text-slate-300">
+                      {intel.network_whois.organization ?? 'Unknown org'}
+                      {intel.network_whois.country && ` · ${intel.network_whois.country}`}
+                      {intel.network_whois.asn && ` · AS${intel.network_whois.asn.replace(/^AS/i, '')}`}
+                    </div>
+                  </div>
+                )}
+                {/* Port scan quick view */}
+                {intel.service_scan && intel.service_scan.length > 0 && (
+                  <div>
+                    <div className="text-xs font-semibold text-slate-400 mb-1">Open Ports</div>
+                    <div className="flex flex-wrap gap-1">
+                      {intel.service_scan.map((p, i) => (
+                        <span key={i} className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-slate-300">
+                          {p.port}/{p.service}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {/* Reputation quick view */}
+                {rep && !rep.error && rep.total_engines > 0 && (
+                  <div>
+                    <div className="text-xs font-semibold text-slate-400 mb-1">VirusTotal</div>
+                    <div className="flex gap-2 text-xs">
+                      <span className="text-error-400">{rep.malicious} malicious</span>
+                      <span className="text-accent-400">{rep.harmless} harmless</span>
+                      <span className="text-slate-500">/ {rep.total_engines} engines</span>
+                    </div>
+                  </div>
+                )}
+                {/* Site preview quick view */}
+                {intel.site_preview && intel.site_preview.title && (
+                  <div>
+                    <div className="text-xs font-semibold text-slate-400 mb-1">Site Title</div>
+                    <div className="text-xs text-slate-300 truncate">{intel.site_preview.title}</div>
+                  </div>
+                )}
+                {/* Intel updated timestamp */}
+                <div>
+                  <div className="text-xs font-semibold text-slate-400 mb-1">Intel Updated</div>
+                  <div className="font-mono text-xs text-slate-500">{formatTimestampShort(intel.updated_at, timeZone)} {timeZone.id}</div>
+                </div>
+                {/* Last check timestamp */}
+                {domain.last_checked_at && (
+                  <div>
+                    <div className="text-xs font-semibold text-slate-400 mb-1">Last Checked</div>
+                    <div className="font-mono text-xs text-slate-500">{formatTimestampShort(domain.last_checked_at, timeZone)} {timeZone.id}</div>
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {showRepModal && (
+        <ReputationReportModal
+          domain={domain}
+          intel={intel}
+          badge={repBadge}
+          scanning={intelLoading || refreshing}
+          scanError={intelError}
+          onRescan={() => executeIntelLookup(true)}
+          onClose={() => setShowRepModal(false)}
+        />
+      )}
+
+      {showParkedModal && typeof document !== 'undefined' && createPortal(
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm animate-fade-in"
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowParkedModal(false);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl animate-slide-up"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between">
+              <div className="flex items-center gap-3">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-warning-500/15 ring-1 ring-warning-500/30">
+                  <ShieldOff className="h-5 w-5 text-warning-400" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-semibold text-white">Parked Domain</h3>
+                  <p className="font-mono text-sm text-slate-400">{domain.name}</p>
+                </div>
+              </div>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowParkedModal(false);
+                }}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 rounded-lg border border-warning-500/20 bg-warning-500/5 p-3">
+              <p className="text-xs font-semibold text-warning-400">Why it was flagged</p>
+              <p className="mt-1.5 text-sm leading-relaxed text-slate-300">
+                {domain.parked_reason ?? 'Detected as a parked domain based on registrar, DNS, or page-content signals.'}
+              </p>
+            </div>
+
+            <div className="mt-4 space-y-2 text-sm">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Detected</span>
+                <span className="text-slate-200">
+                  {domain.parked_checked_at
+                    ? formatTimestampShort(domain.parked_checked_at, timeZone)
+                    : '—'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Registrar</span>
+                <span className="max-w-[60%] truncate text-right text-slate-200">{whois?.registrar ?? '—'}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Expiry</span>
+                <span className="text-slate-200">
+                  {whois?.expiry_date
+                    ? formatTimestampShort(whois.expiry_date, timeZone)
+                    : '—'}
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-5 flex items-center justify-between gap-3">
+              <a
+                href={domain.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => e.stopPropagation()}
+                className="inline-flex items-center gap-1 text-xs text-primary-400 hover:underline"
+              >
+                Visit site <ExternalLink className="h-3 w-3" />
+              </a>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowParkedModal(false);
+                }}
+                className="rounded-lg border border-slate-700 px-4 py-2 text-sm font-medium text-slate-300 transition-colors hover:bg-slate-800"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </div>
+  );
+}
