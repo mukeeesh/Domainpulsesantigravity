@@ -6,7 +6,7 @@ import {
   LogOut, Shield, TicketCheck, Info, Activity, ChevronDown,
 } from 'lucide-react';
 import type { Domain, DomainIntel } from '@/lib/supabase';
-import { fetchDomains, deleteDomain, toggleDomain, runChecks, addDomainsBulk, fetchCveFindings, lookupDomainIntel, getAlertEmail, setAlertEmail, sendTestAlertEmail, type BulkAddResult } from '@/lib/api';
+import { fetchDomains, deleteDomain, toggleDomain, runChecks, addDomainsBulk, runBulkDomainLookups, fetchCveFindings, lookupDomainIntel, getAlertEmail, setAlertEmail, sendTestAlertEmail, type BulkAddResult } from '@/lib/api';
 import { buildCveRows, rowsToCsv, rowsToXlsx, downloadFile } from '@/lib/cveExport';
 import { useApp, TIME_ZONES, type TimeZoneId } from '@/lib/theme';
 import { formatTimestamp } from '@/lib/format';
@@ -207,7 +207,7 @@ function Dashboard() {
   const [checking, setChecking] = useState(false);
   const [checkMessage, setCheckMessage] = useState<string | null>(null);
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<'all' | 'up' | 'down' | 'paused'>('all');
+  const [filter, setFilter] = useState<'all' | 'up' | 'down' | 'paused' | 'parked'>('all');
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [showBulkRemove, setShowBulkRemove] = useState(false);
   const [bulkRemoving, setBulkRemoving] = useState(false);
@@ -279,6 +279,7 @@ function Dashboard() {
   const [bulkInput, setBulkInput] = useState('');
   const [bulkLoading, setBulkLoading] = useState(false);
   const [bulkResult, setBulkResult] = useState<BulkAddResult | null>(null);
+  const [bulkLookupStats, setBulkLookupStats] = useState<{ total: number; completed: number; failed: number } | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
@@ -415,28 +416,70 @@ function Dashboard() {
     });
   }, []);
 
-  const handleDomainAdded = useCallback(async () => {
+  const handleDomainAdded = useCallback(async (domain?: Domain) => {
     await load();
-    // DomainCard auto-loads intelligence on mount (with in-flight deduplication).
+    if (domain) {
+      try {
+        await runChecks(domain.id);
+        await load();
+      } catch { /* uptime check is best-effort after single add */ }
+    }
+    // DomainCard auto-loads intelligence on mount (with queued in-flight deduplication).
   }, [load]);
+
+  const formatBulkStatus = (addedCount: number, stats: { total: number; completed: number; failed: number }): string => {
+    const pending = Math.max(0, stats.total - stats.completed - stats.failed);
+    const parts = [`${stats.completed} completed`];
+    if (pending > 0) parts.push(`${pending} pending`);
+    if (stats.failed > 0) parts.push(`${stats.failed} failed`);
+    return `${addedCount} domain${addedCount === 1 ? '' : 's'} added successfully. Intelligence lookup: ${parts.join(', ')}.`;
+  };
 
   const handleBulkAdd = async () => {
     const lines = bulkInput.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
     if (lines.length === 0) return;
     setBulkLoading(true);
     setBulkResult(null);
+    setBulkLookupStats(null);
     setError(null);
     try {
       const result = await addDomainsBulk(lines);
       setBulkResult(result);
-      setBulkInput('');
+      if (result.added.length > 0) {
+        setBulkInput('');
+      }
       const refreshedDomains = await fetchDomains();
       setDomains(refreshedDomains);
-      const addedNames = new Set(result.added);
-      await Promise.allSettled(
-        refreshedDomains.filter((domain) => addedNames.has(domain.name)).map((domain) => lookupDomainIntel(domain)),
-      );
-      await load();
+      setBulkLoading(false);
+
+      if (result.addedDomains.length > 0) {
+        let completed = 0;
+        let failed = 0;
+        const total = result.addedDomains.length;
+        const initialStats = { total, completed: 0, failed: 0 };
+        setBulkLookupStats(initialStats);
+        setCheckMessage(formatBulkStatus(result.added.length, initialStats));
+
+        const lookupPromise = runBulkDomainLookups(result.addedDomains, {
+          onSuccess: (dom, intel) => {
+            completed++;
+            const nextStats = { total, completed, failed };
+            setBulkLookupStats(nextStats);
+            setCheckMessage(formatBulkStatus(result.added.length, nextStats));
+            handleIntelUpdated(dom.id, intel);
+          },
+          onError: () => {
+            failed++;
+            const nextStats = { total, completed, failed };
+            setBulkLookupStats(nextStats);
+            setCheckMessage(formatBulkStatus(result.added.length, nextStats));
+          },
+        });
+
+        const checksPromise = runChecks().catch(() => null);
+        await Promise.allSettled([lookupPromise, checksPromise]);
+        await load();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Bulk add failed');
     } finally {
@@ -458,6 +501,9 @@ function Dashboard() {
     if (filter === 'up') return d.last_status === 'up';
     if (filter === 'down') return d.last_status === 'down';
     if (filter === 'paused') return !d.enabled;
+    if (filter === 'parked') {
+      return d.is_parked === true || /for sale|marketplace|dan\.com|afternic|sedo|hugedomains|parked/i.test(d.parked_reason ?? '');
+    }
     return true;
   });
 
@@ -586,6 +632,11 @@ function Dashboard() {
                   {bulkResult.added.length > 0 && (
                     <div className="text-accent-600 dark:text-accent-400">
                       Added {bulkResult.added.length}: {bulkResult.added.join(', ')}
+                    </div>
+                  )}
+                  {bulkLookupStats && bulkLookupStats.total > 0 && (
+                    <div className="text-slate-600 dark:text-slate-300">
+                      {formatBulkStatus(bulkResult.added.length, bulkLookupStats)}
                     </div>
                   )}
                   {bulkResult.failed.length > 0 && (
@@ -821,9 +872,14 @@ function Dashboard() {
                   {bulkResult.added.length > 0 && (
                     <div className="text-accent-600 dark:text-accent-400">Added: {bulkResult.added.join(', ')}</div>
                   )}
+                  {bulkLookupStats && bulkLookupStats.total > 0 && (
+                    <div className="text-slate-600 dark:text-slate-300">
+                      {formatBulkStatus(bulkResult.added.length, bulkLookupStats)}
+                    </div>
+                  )}
                   {bulkResult.failed.length > 0 && (
                     <div className="text-error-600 dark:text-error-400">
-                      Failed: {bulkResult.failed.map((f) => `${f.name}`).join(', ')}
+                      Failed: {bulkResult.failed.map((f) => `${f.name} (${f.error})`).join(', ')}
                     </div>
                   )}
                 </div>
@@ -933,7 +989,7 @@ function Dashboard() {
             {/* Filters + search */}
             <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex flex-wrap items-center gap-2">
-                {(['all', 'up', 'down', 'paused'] as const).map((f) => (
+                {(['all', 'up', 'down', 'paused', 'parked'] as const).map((f) => (
                   <button
                     key={f}
                     onClick={() => setFilter(f)}

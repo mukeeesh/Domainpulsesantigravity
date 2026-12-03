@@ -112,11 +112,12 @@ export async function addDomain(rawUrl: string, alertEmail?: string | null): Pro
 
 export interface BulkAddResult {
   added: string[];
+  addedDomains: Domain[];
   failed: Array<{ name: string; error: string }>;
 }
 
 export async function addDomainsBulk(rawUrls: string[]): Promise<BulkAddResult> {
-  const result: BulkAddResult = { added: [], failed: [] };
+  const result: BulkAddResult = { added: [], addedDomains: [], failed: [] };
   const seen = new Set<string>();
 
   for (const raw of rawUrls) {
@@ -124,7 +125,10 @@ export async function addDomainsBulk(rawUrls: string[]): Promise<BulkAddResult> 
     if (!trimmed) continue;
     const url = normalizeUrl(trimmed);
     const name = normalizeDomainName(url);
-    if (!name) continue;
+    if (!name) {
+      result.failed.push({ name: trimmed, error: 'Enter a valid domain such as example.com.' });
+      continue;
+    }
     if (seen.has(name)) {
       result.failed.push({ name, error: 'Duplicate domain in this submission.' });
       continue;
@@ -132,8 +136,9 @@ export async function addDomainsBulk(rawUrls: string[]): Promise<BulkAddResult> 
     seen.add(name);
 
     try {
-      await addDomain(url);
+      const inserted = await addDomain(url);
       result.added.push(name);
+      result.addedDomains.push(inserted);
     } catch (err) {
       result.failed.push({ name, error: userFacingError(err, 'Could not add this domain.') });
     }
@@ -190,9 +195,36 @@ export async function fetchDomainChecks(domainId: string, limit = 50) {
   return data ?? [];
 }
 
-async function getEdgeFunctionHeaders(requireAuth = false): Promise<Record<string, string>> {
+let refreshInFlight: Promise<string | null> | null = null;
+
+async function getValidAccessToken(forceRefresh = false): Promise<string | null> {
   const { data: { session } } = await supabase.auth.getSession();
-  const token = session?.access_token;
+  const token = session?.access_token ?? null;
+  const expiresAtMs = session?.expires_at ? session.expires_at * 1000 : null;
+  const isExpiringSoon = expiresAtMs !== null && expiresAtMs <= Date.now() + 60_000;
+
+  if (token && !forceRefresh && !isExpiringSoon) {
+    return token;
+  }
+
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      try {
+        const { data, error } = await supabase.auth.refreshSession();
+        if (error || !data.session?.access_token) return null;
+        return data.session.access_token;
+      } catch {
+        return null;
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+  }
+  return await refreshInFlight;
+}
+
+async function getEdgeFunctionHeaders(requireAuth = false, forceRefresh = false): Promise<Record<string, string>> {
+  const token = await getValidAccessToken(forceRefresh);
   if (requireAuth && !token) {
     throw new Error('Please sign in again to perform this action.');
   }
@@ -201,6 +233,72 @@ async function getEdgeFunctionHeaders(requireAuth = false): Promise<Record<strin
     apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
     'Content-Type': 'application/json',
   };
+}
+
+const TRANSIENT_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+
+function isTransientNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') return true;
+  return /network|failed to fetch|load failed|timeout|econnreset/i.test(err.message);
+}
+
+async function fetchEdgeWithAuth(
+  url: string,
+  init: Omit<RequestInit, 'signal'> & { timeoutMs?: number },
+  requireAuth = true,
+  maxTransientRetries = 2,
+): Promise<Response> {
+  const { timeoutMs = 45000, ...restInit } = init;
+  let forceAuthRefresh = false;
+
+  for (let attempt = 0; attempt <= maxTransientRetries; attempt++) {
+    const headers = await getEdgeFunctionHeaders(requireAuth, forceAuthRefresh);
+    forceAuthRefresh = false;
+    try {
+      const response = await fetch(url, {
+        ...restInit,
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      if (response.status === 401 && requireAuth && attempt === 0) {
+        forceAuthRefresh = true;
+        // Force a fresh session and immediately retry once.
+        const retryHeaders = await getEdgeFunctionHeaders(true, true);
+        const retried = await fetch(url, {
+          ...restInit,
+          headers: retryHeaders,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!TRANSIENT_HTTP_STATUSES.has(retried.status) || attempt === maxTransientRetries) {
+          return retried;
+        }
+        const backoffMs = 900 * Math.pow(2, attempt) + Math.floor(Math.random() * 250);
+        await new Promise((r) => setTimeout(r, backoffMs));
+        continue;
+      }
+
+      if (TRANSIENT_HTTP_STATUSES.has(response.status) && attempt < maxTransientRetries) {
+        const retryAfter = response.headers.get('retry-after');
+        const waitMs = retryAfter && /^\d+$/.test(retryAfter)
+          ? Math.min(Number(retryAfter) * 1000, 4000)
+          : 900 * Math.pow(2, attempt) + Math.floor(Math.random() * 250);
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+
+      return response;
+    } catch (err) {
+      if (!isTransientNetworkError(err) || attempt === maxTransientRetries) {
+        throw err;
+      }
+      const waitMs = 900 * Math.pow(2, attempt) + Math.floor(Math.random() * 250);
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+
+  throw new Error('Request failed after retries.');
 }
 
 async function parseEdgeError(response: Response, fallbackPrefix: string): Promise<string> {
@@ -218,20 +316,21 @@ async function parseEdgeError(response: Response, fallbackPrefix: string): Promi
   } catch {
     // ignore body read error
   }
-  if (response.status === 401) return detail || 'Your session has expired. Please sign in again.';
+  if (response.status === 401) return detail || 'Session expired or unauthorized. Please sign in again.';
+  if (response.status === 400) return detail || 'Invalid domain name or lookup parameters.';
   if (response.status === 403) return detail || 'Permission denied for this domain.';
-  if (response.status === 429) return detail || 'Rate limit exceeded. Please wait a moment and try again.';
+  if (response.status === 429) return detail || 'External API or lookup rate limit exceeded (HTTP 429). Click Retry in a moment.';
+  if (response.status >= 502) return detail || `Lookup service temporarily unavailable (HTTP ${response.status}). Click Retry.`;
   return detail ? `${fallbackPrefix} (${response.status}): ${detail}` : `${fallbackPrefix} (${response.status})`;
 }
 
 export async function runChecks(domainId?: string): Promise<{ checked: number; up: number; down: number }> {
   const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/check-domains`;
-  const response = await fetch(url, {
+  const response = await fetchEdgeWithAuth(url, {
     method: 'POST',
-    headers: await getEdgeFunctionHeaders(true),
     body: JSON.stringify(domainId ? { domain_id: domainId } : {}),
-    signal: AbortSignal.timeout(45000),
-  });
+    timeoutMs: 45000,
+  }, true, 1);
   if (!response.ok) {
     throw new Error(await parseEdgeError(response, 'Check failed'));
   }
@@ -253,6 +352,29 @@ export async function fetchDomainIntel(domainId: string): Promise<DomainIntel | 
 }
 
 const inflightIntelLookups = new Map<string, Promise<DomainIntel>>();
+const MAX_CONCURRENT_LOOKUPS = 2;
+let activeLookups = 0;
+const pendingLookupQueue: Array<() => void> = [];
+
+function scheduleQueuedLookup<T>(fn: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      activeLookups++;
+      fn()
+        .then(resolve, reject)
+        .finally(() => {
+          activeLookups--;
+          const next = pendingLookupQueue.shift();
+          if (next) next();
+        });
+    };
+    if (activeLookups < MAX_CONCURRENT_LOOKUPS) {
+      start();
+    } else {
+      pendingLookupQueue.push(start);
+    }
+  });
+}
 
 export async function lookupDomainIntel(
   domain: Domain,
@@ -262,25 +384,23 @@ export async function lookupDomainIntel(
   const existing = inflightIntelLookups.get(key);
   if (existing) return existing;
 
-  const task = (async () => {
+  const task = scheduleQueuedLookup(async () => {
     const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/domain-lookup`;
-    const headers = await getEdgeFunctionHeaders(true);
     let response: Response;
     try {
-      response = await fetch(url, {
+      response = await fetchEdgeWithAuth(url, {
         method: 'POST',
-        headers,
         body: JSON.stringify({
           domain_id: domain.id,
           domain_name: domain.name,
           domain_url: domain.url,
           force: options.force === true,
         }),
-        signal: AbortSignal.timeout(60000),
-      });
+        timeoutMs: 60000,
+      }, true, 2);
     } catch (err) {
       if (err instanceof Error && err.name === 'TimeoutError') {
-        throw new Error('Intelligence lookup timed out. Please try again.');
+        throw new Error('External intelligence lookup timed out. Click Retry.');
       }
       throw new Error(err instanceof Error ? err.message : 'Network error during intelligence lookup.');
     }
@@ -299,7 +419,7 @@ export async function lookupDomainIntel(
       domain_name: json.domain_name ?? domain.name,
       updated_at: json.updated_at ?? new Date().toISOString(),
     } as DomainIntel;
-  })();
+  });
 
   inflightIntelLookups.set(key, task);
   try {
@@ -307,6 +427,35 @@ export async function lookupDomainIntel(
   } finally {
     inflightIntelLookups.delete(key);
   }
+}
+
+export interface BulkLookupCallbacks {
+  onSuccess?: (domain: Domain, intel: DomainIntel) => void;
+  onError?: (domain: Domain, error: string) => void;
+}
+
+export async function runBulkDomainLookups(
+  domains: Domain[],
+  callbacks?: BulkLookupCallbacks,
+): Promise<{ completed: number; failed: number }> {
+  let completed = 0;
+  let failed = 0;
+
+  await Promise.allSettled(
+    domains.map(async (domain) => {
+      try {
+        const intel = await lookupDomainIntel(domain);
+        completed++;
+        callbacks?.onSuccess?.(domain, intel);
+      } catch (err) {
+        failed++;
+        const message = err instanceof Error ? err.message : 'Intelligence scan failed';
+        callbacks?.onError?.(domain, message);
+      }
+    }),
+  );
+
+  return { completed, failed };
 }
 
 // ---------- Support tickets ----------
@@ -496,15 +645,14 @@ export interface EmailTestResult {
 
 export async function sendTestAlertEmail(options?: { email?: string | null; domainId?: string }): Promise<EmailTestResult> {
   const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/email-test`;
-  const response = await fetch(url, {
+  const response = await fetchEdgeWithAuth(url, {
     method: 'POST',
-    headers: await getEdgeFunctionHeaders(true),
     body: JSON.stringify({
       ...(options?.email ? { email: options.email } : {}),
       ...(options?.domainId ? { domain_id: options.domainId } : {}),
     }),
-    signal: AbortSignal.timeout(20000),
-  });
+    timeoutMs: 20000,
+  }, true, 1);
   if (!response.ok) {
     throw new Error(await parseEdgeError(response, 'Email test failed'));
   }
@@ -514,12 +662,11 @@ export async function sendTestAlertEmail(options?: { email?: string | null; doma
 
 export async function scanCves(domain: Domain): Promise<{ found: number }> {
   const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/cve-scan`;
-  const response = await fetch(url, {
+  const response = await fetchEdgeWithAuth(url, {
     method: 'POST',
-    headers: await getEdgeFunctionHeaders(true),
     body: JSON.stringify({ domain_id: domain.id, domain_name: domain.name }),
-    signal: AbortSignal.timeout(30000),
-  });
+    timeoutMs: 30000,
+  }, true, 1);
   if (!response.ok) {
     throw new Error(await parseEdgeError(response, 'CVE scan failed'));
   }
@@ -591,12 +738,11 @@ export async function fetchLatestWatchRun(): Promise<BrandWatchRun | null> {
 
 export async function runBrandWatch(keyword?: string): Promise<{ scanned: number; newFindings: number; highRisk: number; email: { sent: boolean; error: string | null } }> {
   const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/brand-watch`;
-  const response = await fetch(url, {
+  const response = await fetchEdgeWithAuth(url, {
     method: 'POST',
-    headers: await getEdgeFunctionHeaders(true),
     body: JSON.stringify(keyword ? { keyword } : {}),
-    signal: AbortSignal.timeout(45000),
-  });
+    timeoutMs: 45000,
+  }, true, 1);
   if (!response.ok) {
     throw new Error(await parseEdgeError(response, 'Brand watch scan failed'));
   }

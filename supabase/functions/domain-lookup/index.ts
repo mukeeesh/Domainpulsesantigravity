@@ -1609,7 +1609,8 @@ Deno.serve(async (req: Request) => {
 
     const supabaseUrl = Deno.env.get("SUPABASE_URL") as string;
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") as string;
-    const supabase = createClient(supabaseUrl, serviceRoleKey);
+    const anonKey = req.headers.get("apikey")?.trim() || Deno.env.get("SUPABASE_ANON_KEY") || "";
+    const adminClient = createClient(supabaseUrl, serviceRoleKey);
 
     // Verify caller authentication and domain ownership
     const authHeader = req.headers.get("Authorization") ?? "";
@@ -1621,18 +1622,54 @@ Deno.serve(async (req: Request) => {
     const isServiceCaller = token === serviceRoleKey;
     let callerUserId: string | null = null;
     if (!isServiceCaller) {
-      const { data: userData, error: authErr } = await supabase.auth.getUser(token);
-      if (authErr || !userData?.user) {
+      try {
+        const { data: userData, error: authErr } = await adminClient.auth.getUser(token);
+        if (!authErr && userData?.user?.id) {
+          callerUserId = userData.user.id;
+        }
+      } catch { /* fall through to direct Auth endpoint check */ }
+
+      if (!callerUserId && anonKey) {
+        try {
+          const authResp = await fetch(`${supabaseUrl}/auth/v1/user`, {
+            headers: { apikey: anonKey, Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (authResp.ok) {
+            const u = await authResp.json() as { id?: unknown };
+            if (typeof u?.id === "string" && u.id) callerUserId = u.id;
+          }
+        } catch { /* ignore */ }
+      }
+
+      if (!callerUserId) {
         return jsonResponse({ error: "Invalid or expired session. Please sign in again." }, 401);
       }
-      callerUserId = userData.user.id;
     }
 
-    const { data: domainRow, error: domainErr } = await supabase
+    const userClient = !isServiceCaller && anonKey
+      ? createClient(supabaseUrl, anonKey, {
+          global: { headers: { Authorization: `Bearer ${token}` } },
+          auth: { autoRefreshToken: false, persistSession: false },
+        })
+      : null;
+
+    let supabase = adminClient;
+    let { data: domainRow, error: domainErr } = await supabase
       .from("domains")
       .select("id, user_id, reputation_badge, alert_email")
       .eq("id", domainId)
       .maybeSingle();
+
+    if (domainErr && userClient) {
+      console.warn("Admin client domains query failed, using caller client:", domainErr);
+      supabase = userClient;
+      ({ data: domainRow, error: domainErr } = await supabase
+        .from("domains")
+        .select("id, user_id, reputation_badge, alert_email")
+        .eq("id", domainId)
+        .maybeSingle());
+    }
 
     if (domainErr) {
       console.error("Domain query error:", domainErr);

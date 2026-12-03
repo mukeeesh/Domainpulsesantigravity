@@ -33,18 +33,41 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const admin = createClient(
-      Deno.env.get("SUPABASE_URL") as string,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") as string,
-    );
-    const { data: userData, error: authErr } = await admin.auth.getUser(token);
-    const user = userData?.user ?? null;
-    if (authErr || !user) {
+    const supabaseUrl = Deno.env.get("SUPABASE_URL") as string;
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") as string;
+    const anonKey = req.headers.get("apikey")?.trim() || Deno.env.get("SUPABASE_ANON_KEY") || "";
+    const admin = createClient(supabaseUrl, serviceRoleKey);
+
+    let user: { id: string; email?: string | null } | null = null;
+    try {
+      const { data: userData, error: authErr } = await admin.auth.getUser(token);
+      if (!authErr && userData?.user?.id) {
+        user = { id: userData.user.id, email: userData.user.email ?? null };
+      }
+    } catch { /* fall through */ }
+    if (!user && anonKey) {
+      const authResp = await fetch(`${supabaseUrl}/auth/v1/user`, {
+        headers: { apikey: anonKey, Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (authResp.ok) {
+        const u = await authResp.json() as { id?: unknown; email?: string | null };
+        if (typeof u?.id === "string" && u.id) user = { id: u.id, email: u.email ?? null };
+      }
+    }
+    if (!user) {
       return new Response(
         JSON.stringify({ sent: false, error: "Invalid session. Please sign in again." }),
         { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
+
+    const userClient = anonKey
+      ? createClient(supabaseUrl, anonKey, {
+          global: { headers: { Authorization: `Bearer ${token}` } },
+          auth: { autoRefreshToken: false, persistSession: false },
+        })
+      : admin;
 
     let reqBody: { email?: unknown; domain_id?: unknown } = {};
     try {
@@ -62,21 +85,36 @@ Deno.serve(async (req: Request) => {
     let domainName: string | null = null;
     let domainAlertEmail: string | null = null;
     if (domainId) {
-      const { data: domRow } = await admin
+      let { data: domRow, error: domErr } = await admin
         .from("domains")
         .select("name, alert_email")
         .eq("id", domainId)
         .eq("user_id", user.id)
         .maybeSingle();
+      if (domErr && userClient !== admin) {
+        ({ data: domRow } = await userClient
+          .from("domains")
+          .select("name, alert_email")
+          .eq("id", domainId)
+          .eq("user_id", user.id)
+          .maybeSingle());
+      }
       domainName = (domRow as { name?: string; alert_email?: string | null } | null)?.name ?? null;
       domainAlertEmail = (domRow as { name?: string; alert_email?: string | null } | null)?.alert_email ?? null;
     }
 
-    const { data: profileRow } = await admin
+    let { data: profileRow, error: profErr } = await admin
       .from("profiles")
       .select("alert_email")
       .eq("id", user.id)
       .maybeSingle();
+    if (profErr && userClient !== admin) {
+      ({ data: profileRow } = await userClient
+        .from("profiles")
+        .select("alert_email")
+        .eq("id", user.id)
+        .maybeSingle());
+    }
     const profileAlertEmail = (profileRow as { alert_email?: string | null } | null)?.alert_email ?? null;
 
     const recipient = requestedEmail || domainAlertEmail || profileAlertEmail;

@@ -74,6 +74,7 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
     setIntelError(null);
     try {
       const data = await lookupDomainIntel(domain, { force });
+      autoLoadedRef.current = true;
       setIntel(data);
       onIntelUpdated?.(domain.id, data);
     } catch (err) {

@@ -137,6 +137,31 @@ const BROWSER_HEADERS: Record<string, string> = {
   "Upgrade-Insecure-Requests": "1",
 };
 
+async function verifyCallerUser(
+  supabaseUrl: string,
+  adminClient: ReturnType<typeof createClient>,
+  anonKey: string,
+  token: string,
+): Promise<string | null> {
+  try {
+    const { data, error } = await adminClient.auth.getUser(token);
+    if (!error && data?.user?.id) return data.user.id;
+  } catch { /* fall through to direct Auth lookup */ }
+
+  if (!anonKey) return null;
+  try {
+    const resp = await fetch(`${supabaseUrl}/auth/v1/user`, {
+      headers: { apikey: anonKey, Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!resp.ok) return null;
+    const u = await resp.json() as { id?: unknown };
+    return typeof u?.id === "string" && u.id ? u.id : null;
+  } catch {
+    return null;
+  }
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
@@ -145,7 +170,8 @@ Deno.serve(async (req: Request) => {
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL") as string;
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") as string;
-    const supabase = createClient(supabaseUrl, serviceRoleKey);
+    const anonKey = req.headers.get("apikey")?.trim() || Deno.env.get("SUPABASE_ANON_KEY") || "";
+    const adminClient = createClient(supabaseUrl, serviceRoleKey);
 
     let reqBody: { domain_id?: string; trigger?: string } = {};
     try {
@@ -158,11 +184,8 @@ Deno.serve(async (req: Request) => {
     const authHeader = req.headers.get("Authorization") ?? "";
     const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     let scopedUserId: string | null = null;
-    if (token && token !== serviceRoleKey) {
-      const { data: userData } = await supabase.auth.getUser(token);
-      if (userData?.user) {
-        scopedUserId = userData.user.id;
-      }
+    if (token && token !== serviceRoleKey && token !== anonKey) {
+      scopedUserId = await verifyCallerUser(supabaseUrl, adminClient, anonKey, token);
     }
 
     if (!scopedUserId && token !== serviceRoleKey && reqBody.trigger !== "cron") {
@@ -172,21 +195,35 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    let query = supabase
-      .from("domains")
-      .select("id, name, url, alert_email, enabled, user_id, last_status")
-      .eq("enabled", true);
+    const userClient = scopedUserId && anonKey
+      ? createClient(supabaseUrl, anonKey, {
+          global: { headers: { Authorization: `Bearer ${token}` } },
+          auth: { autoRefreshToken: false, persistSession: false },
+        })
+      : null;
 
-    if (scopedUserId) {
-      query = query.eq("user_id", scopedUserId);
-    }
-    if (typeof reqBody.domain_id === "string" && reqBody.domain_id.trim()) {
-      query = query.eq("id", reqBody.domain_id.trim());
-    }
+    const buildQuery = (client: ReturnType<typeof createClient>) => {
+      let q = client
+        .from("domains")
+        .select("id, name, url, alert_email, enabled, user_id, last_status")
+        .eq("enabled", true);
+      if (scopedUserId) q = q.eq("user_id", scopedUserId);
+      if (typeof reqBody.domain_id === "string" && reqBody.domain_id.trim()) {
+        q = q.eq("id", reqBody.domain_id.trim());
+      }
+      return q;
+    };
 
-    const { data: domains, error: fetchError } = await query;
+    let db = adminClient;
+    let { data: domains, error: fetchError } = await buildQuery(db);
+    if (fetchError && userClient) {
+      console.warn("Admin domain fetch failed, using caller client:", fetchError);
+      db = userClient;
+      ({ data: domains, error: fetchError } = await buildQuery(db));
+    }
 
     if (fetchError) throw fetchError;
+    const supabase = db;
 
     const results: Array<{
       domain_id: string;
