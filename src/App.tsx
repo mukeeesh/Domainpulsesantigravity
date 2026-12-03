@@ -3,7 +3,7 @@ import {
   Plus, RefreshCw, Radar, Loader2, AlertCircle, Globe, Search,
   Sun, Moon, Clock, Layers, PanelLeftClose, PanelLeftOpen, Settings,
   Trash2, FileSpreadsheet, FileText as FileTextIcon, CheckCircle2,
-  LogOut, Shield, TicketCheck, Info, Activity, ChevronDown,
+  LogOut, Shield, TicketCheck, Info, Activity, ChevronDown, Bell,
 } from 'lucide-react';
 import type { Domain, DomainIntel } from '@/lib/supabase';
 import { fetchDomains, deleteDomain, toggleDomain, runChecks, addDomainsBulk, runBulkDomainLookups, fetchCveFindings, lookupDomainIntel, getAlertEmail, setAlertEmail, sendTestAlertEmail, type BulkAddResult } from '@/lib/api';
@@ -13,6 +13,7 @@ import { formatTimestamp } from '@/lib/format';
 import { StatsOverview } from '@/components/StatsOverview';
 import { DomainCard } from '@/components/DomainCard';
 import { AddDomainModal } from '@/components/AddDomainModal';
+import { BulkAddSummaryModal } from '@/components/BulkAddSummaryModal';
 import { DomainDetail } from '@/components/DomainDetail';
 import { AuthScreen } from '@/components/AuthScreen';
 import { Footer } from '@/components/Footer';
@@ -20,10 +21,12 @@ import { Chatbot } from '@/components/Chatbot';
 import { AboutPage } from '@/pages/AboutPage';
 import { TicketsPage } from '@/pages/TicketsPage';
 import { AdminPage } from '@/pages/AdminPage';
+import { EmailAlertsPage } from '@/pages/EmailAlertsPage';
 import { PrivacyPage, TermsPage } from '@/pages/LegalPages';
 
 export type Route =
   | { page: 'dashboard' }
+  | { page: 'alerts' }
   | { page: 'about' }
   | { page: 'tickets' }
   | { page: 'admin' }
@@ -32,6 +35,7 @@ export type Route =
 
 function parseHash(): Route {
   const h = window.location.hash.replace(/^#\/?/, '');
+  if (h === 'alerts') return { page: 'alerts' };
   if (h === 'about') return { page: 'about' };
   if (h === 'tickets') return { page: 'tickets' };
   if (h === 'admin') return { page: 'admin' };
@@ -118,6 +122,7 @@ function Shell({ route, setRoute, isAdmin, profile, signOut }: ShellProps) {
           </button>
           <nav className="hidden items-center gap-1 sm:flex">
             <NavBtn active={route.page === 'dashboard'} onClick={() => nav('dashboard')} icon={<Activity className="h-3.5 w-3.5" />}>Dashboard</NavBtn>
+            <NavBtn active={route.page === 'alerts'} onClick={() => nav('alerts')} icon={<Bell className="h-3.5 w-3.5" />}>Email Alerts</NavBtn>
             <NavBtn active={route.page === 'tickets'} onClick={() => nav('tickets')} icon={<TicketCheck className="h-3.5 w-3.5" />}>Support</NavBtn>
             <NavBtn active={route.page === 'about'} onClick={() => nav('about')} icon={<Info className="h-3.5 w-3.5" />}>About</NavBtn>
             {isAdmin && (
@@ -144,6 +149,9 @@ function Shell({ route, setRoute, isAdmin, profile, signOut }: ShellProps) {
                     <p className="truncate text-xs dark:text-slate-500 text-slate-400">{profile?.email}</p>
                     <p className="mt-1 text-xs dark:text-slate-400 text-slate-500">{isAdmin ? 'Administrator' : 'Customer'} · {profile?.membership_status ?? 'FREE'} membership</p>
                   </div>
+                  <button onClick={() => nav('alerts')} className="flex w-full items-center gap-2 px-3 py-2 text-sm dark:text-slate-300 text-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800">
+                    <Bell className="h-3.5 w-3.5" /> Email Alerts
+                  </button>
                   <button onClick={() => nav('tickets')} className="flex w-full items-center gap-2 px-3 py-2 text-sm dark:text-slate-300 text-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800">
                     <TicketCheck className="h-3.5 w-3.5" /> Support Tickets
                   </button>
@@ -169,6 +177,7 @@ function Shell({ route, setRoute, isAdmin, profile, signOut }: ShellProps) {
 
       <main className="flex-1">
         {route.page === 'dashboard' && <Dashboard />}
+        {route.page === 'alerts' && <EmailAlertsPage />}
         {route.page === 'about' && <AboutPage />}
         {route.page === 'tickets' && <TicketsPage isAdmin={isAdmin} />}
         {route.page === 'admin' && <AdminPage />}
@@ -207,7 +216,7 @@ function Dashboard() {
   const [checking, setChecking] = useState(false);
   const [checkMessage, setCheckMessage] = useState<string | null>(null);
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<'all' | 'up' | 'down' | 'paused' | 'parked'>('all');
+  const [filter, setFilter] = useState<'all' | 'up' | 'down' | 'paused' | 'parked' | 'newly_added'>('all');
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [showBulkRemove, setShowBulkRemove] = useState(false);
   const [bulkRemoving, setBulkRemoving] = useState(false);
@@ -280,6 +289,8 @@ function Dashboard() {
   const [bulkLoading, setBulkLoading] = useState(false);
   const [bulkResult, setBulkResult] = useState<BulkAddResult | null>(null);
   const [bulkLookupStats, setBulkLookupStats] = useState<{ total: number; completed: number; failed: number } | null>(null);
+  const [showBulkSummary, setShowBulkSummary] = useState(false);
+  const [newlyAddedIds, setNewlyAddedIds] = useState<Set<string>>(new Set());
 
   const load = useCallback(async () => {
     setError(null);
@@ -417,8 +428,16 @@ function Dashboard() {
   }, []);
 
   const handleDomainAdded = useCallback(async (domain?: Domain) => {
+    if (domain) {
+      setNewlyAddedIds((prev) => {
+        const next = new Set(prev);
+        next.add(domain.id);
+        return next;
+      });
+    }
     await load();
     if (domain) {
+      setCheckMessage(`Added ${domain.name} to monitoring — running initial availability & intelligence checks.`);
       try {
         await runChecks(domain.id);
         await load();
@@ -445,8 +464,14 @@ function Dashboard() {
     try {
       const result = await addDomainsBulk(lines);
       setBulkResult(result);
+      setShowBulkSummary(true);
       if (result.added.length > 0) {
         setBulkInput('');
+        setNewlyAddedIds((prev) => {
+          const next = new Set(prev);
+          result.addedDomains.forEach((d) => next.add(d.id));
+          return next;
+        });
       }
       const refreshedDomains = await fetchDomains();
       setDomains(refreshedDomains);
@@ -476,7 +501,9 @@ function Dashboard() {
           },
         });
 
-        const checksPromise = runChecks().catch(() => null);
+        const checksPromise = Promise.allSettled(
+          result.addedDomains.map((dom) => runChecks(dom.id)),
+        );
         await Promise.allSettled([lookupPromise, checksPromise]);
         await load();
       }
@@ -496,16 +523,29 @@ function Dashboard() {
     });
   };
 
-  const filtered = domains.filter((d) => {
-    if (search && !d.name.toLowerCase().includes(search.toLowerCase())) return false;
-    if (filter === 'up') return d.last_status === 'up';
-    if (filter === 'down') return d.last_status === 'down';
-    if (filter === 'paused') return !d.enabled;
-    if (filter === 'parked') {
-      return d.is_parked === true || /for sale|marketplace|dan\.com|afternic|sedo|hugedomains|parked/i.test(d.parked_reason ?? '');
-    }
-    return true;
-  });
+  const isParkedOrForSale = (d: Domain): boolean =>
+    d.is_parked === true ||
+    /for sale|marketplace|dan\.com|afternic|sedo|hugedomains|expireddomains|parked/i.test(d.parked_reason ?? '');
+
+  const isNewlyAddedDomain = (d: Domain): boolean => {
+    if (newlyAddedIds.has(d.id)) return true;
+    const ms = new Date(d.created_at).getTime();
+    return !Number.isNaN(ms) && Date.now() - ms < 15 * 60_000;
+  };
+
+  const newlyAddedCount = domains.filter(isNewlyAddedDomain).length;
+
+  const filtered = domains
+    .filter((d) => {
+      if (search && !d.name.toLowerCase().includes(search.toLowerCase())) return false;
+      if (filter === 'up') return d.last_status === 'up';
+      if (filter === 'down') return d.last_status === 'down';
+      if (filter === 'paused') return !d.enabled;
+      if (filter === 'parked') return isParkedOrForSale(d);
+      if (filter === 'newly_added') return isNewlyAddedDomain(d);
+      return true;
+    })
+    .sort((a, b) => Number(isParkedOrForSale(b)) - Number(isParkedOrForSale(a)));
 
   const allVisibleChecked = filtered.length > 0 && filtered.every((d) => checkedIds.has(d.id));
 
@@ -632,6 +672,11 @@ function Dashboard() {
                   {bulkResult.added.length > 0 && (
                     <div className="text-accent-600 dark:text-accent-400">
                       Added {bulkResult.added.length}: {bulkResult.added.join(', ')}
+                    </div>
+                  )}
+                  {(bulkResult.alreadyMonitored.length > 0 || bulkResult.batchDuplicates.length > 0) && (
+                    <div className="text-amber-600 dark:text-amber-400">
+                      Duplicates {bulkResult.alreadyMonitored.length + bulkResult.batchDuplicates.length}: {[...new Set([...bulkResult.alreadyMonitored, ...bulkResult.batchDuplicates])].join(', ')}
                     </div>
                   )}
                   {bulkLookupStats && bulkLookupStats.total > 0 && (
@@ -872,6 +917,11 @@ function Dashboard() {
                   {bulkResult.added.length > 0 && (
                     <div className="text-accent-600 dark:text-accent-400">Added: {bulkResult.added.join(', ')}</div>
                   )}
+                  {(bulkResult.alreadyMonitored.length > 0 || bulkResult.batchDuplicates.length > 0) && (
+                    <div className="text-amber-600 dark:text-amber-400">
+                      Already monitored: {[...new Set([...bulkResult.alreadyMonitored, ...bulkResult.batchDuplicates])].join(', ')}
+                    </div>
+                  )}
                   {bulkLookupStats && bulkLookupStats.total > 0 && (
                     <div className="text-slate-600 dark:text-slate-300">
                       {formatBulkStatus(bulkResult.added.length, bulkLookupStats)}
@@ -989,17 +1039,24 @@ function Dashboard() {
             {/* Filters + search */}
             <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex flex-wrap items-center gap-2">
-                {(['all', 'up', 'down', 'paused', 'parked'] as const).map((f) => (
+                {([
+                  { id: 'all', label: 'All' },
+                  { id: 'up', label: 'Up' },
+                  { id: 'down', label: 'Down' },
+                  { id: 'paused', label: 'Paused' },
+                  { id: 'parked', label: 'Parked' },
+                  { id: 'newly_added', label: newlyAddedCount > 0 ? `Newly Added (${newlyAddedCount})` : 'Newly Added' },
+                ] as const).map((f) => (
                   <button
-                    key={f}
-                    onClick={() => setFilter(f)}
-                    className={`rounded-lg px-3 py-1.5 text-sm font-medium capitalize transition-colors ${
-                      filter === f
+                    key={f.id}
+                    onClick={() => setFilter(f.id)}
+                    className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
+                      filter === f.id
                         ? 'dark:bg-slate-800 dark:text-white bg-slate-900 text-white'
                         : 'dark:text-slate-400 dark:hover:bg-slate-800/50 dark:hover:text-slate-200 text-slate-600 hover:bg-slate-200'
                     }`}
                   >
-                    {f}
+                    {f.label}
                   </button>
                 ))}
               </div>
@@ -1047,6 +1104,17 @@ function Dashboard() {
       </div>
 
       {showAdd && <AddDomainModal onClose={() => setShowAdd(false)} onAdded={handleDomainAdded} />}
+      {showBulkSummary && bulkResult && (
+        <BulkAddSummaryModal
+          result={bulkResult}
+          lookupStats={bulkLookupStats}
+          onClose={() => setShowBulkSummary(false)}
+          onViewMonitored={() => {
+            setShowBulkSummary(false);
+            setFilter(bulkResult.added.length > 0 ? 'newly_added' : 'all');
+          }}
+        />
+      )}
       {showBulkRemove && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm animate-fade-in"

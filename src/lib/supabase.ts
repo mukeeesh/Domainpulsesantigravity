@@ -24,6 +24,12 @@ export interface Domain {
   parked_reason: string | null;
   parked_checked_at: string | null;
   reputation_badge: 'CLEAN' | 'MALICIOUS' | 'SUSPICIOUS' | 'UNKNOWN' | null;
+  consecutive_failures?: number;
+  failure_threshold?: number;
+  last_success_at?: string | null;
+  last_failure_at?: string | null;
+  downtime_started_at?: string | null;
+  last_error?: string | null;
   created_at: string;
 }
 
@@ -262,11 +268,59 @@ export interface EmailAlert {
   user_id: string | null;
   domain_id: string | null;
   domain_name: string | null;
+  incident_id?: string | null;
+  incident_ref?: string | null;
   alert_type: string;
   previous_status: string | null;
   new_status: string | null;
+  subject?: string | null;
+  recipient?: string | null;
   sent_ok: boolean;
+  delivery_status?: 'pending' | 'delivered' | 'failed' | 'not_configured';
   error: string | null;
+  created_at: string;
+}
+
+export interface MonitoringIncident {
+  id: string;
+  incident_ref: string;
+  user_id: string;
+  domain_id: string | null;
+  domain_name: string;
+  status: 'OPEN' | 'RESOLVED';
+  detected_at: string;
+  last_success_at: string | null;
+  recovered_at: string | null;
+  duration_seconds: number | null;
+  http_status: number | null;
+  response_time_ms: number | null;
+  dns_status: string | null;
+  tls_status: string | null;
+  failure_reason: string | null;
+  recovery_http_status: number | null;
+  recovery_response_time_ms: number | null;
+  screenshot_path: string | null;
+  screenshot_status: 'pending' | 'captured' | 'error_page_captured' | 'failed' | 'unavailable';
+  screenshot_captured_at: string | null;
+  screenshot_error: string | null;
+  last_good_screenshot_path: string | null;
+  last_good_screenshot_at: string | null;
+  downtime_email_sent: boolean;
+  recovery_email_sent: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IncidentEvent {
+  id: string;
+  user_id: string;
+  domain_id: string | null;
+  domain_name: string;
+  incident_id: string | null;
+  incident_ref: string | null;
+  event_type: string;
+  title: string;
+  details: Record<string, unknown> | null;
   created_at: string;
 }
 

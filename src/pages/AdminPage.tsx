@@ -170,7 +170,7 @@ function AlertsTab() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchEmailAlerts()
+    fetchEmailAlerts(true)
       .then(setAlerts)
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load alerts'))
       .finally(() => setLoading(false));

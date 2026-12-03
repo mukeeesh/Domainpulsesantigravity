@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { MoreVertical, Clock, Zap, ShieldCheck, ExternalLink, Building2, Calendar, ShieldAlert, ChevronDown, ChevronUp, Loader2, RefreshCw, ShieldOff, Ban, X, Tag } from 'lucide-react';
+import { MoreVertical, Clock, Zap, ShieldCheck, ExternalLink, Building2, Calendar, ShieldAlert, ChevronDown, ChevronUp, Loader2, RefreshCw, ShieldOff, Ban, X, Tag, AlertTriangle } from 'lucide-react';
 import type { Domain, DomainIntel } from '@/lib/supabase';
 import { fetchDomainIntel, lookupDomainIntel } from '@/lib/api';
-import { formatRelativeTime, formatResponseTime, formatSSLExpiry, formatTimestampShort } from '@/lib/format';
+import { formatRelativeTime, formatResponseTime, formatTimestampShort } from '@/lib/format';
+import { deriveSslDisplayState } from '@/lib/sslDisplay';
 import { useApp } from '@/lib/theme';
 import { ReputationBadgeBadge, ReputationReportModal } from './ReputationBadge';
 import { deriveReputationBadge } from '@/lib/reputation';
@@ -30,8 +31,12 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
   const autoLoadedRef = useRef(false);
   const domainRef = useRef(domain);
   domainRef.current = domain;
-  const ssl = formatSSLExpiry(domain.ssl_expires_at);
   const { timeZone } = useApp();
+  const sslState = deriveSslDisplayState(domain, intel, {
+    loading: intelLoading || refreshing,
+    error: intelError,
+    timeZone,
+  });
 
   useEffect(() => {
     let active = true;
@@ -43,14 +48,21 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
         if (!active) return;
         setIntel(data);
 
-        // Auto-load intelligence only for newly added domains (created within last 60s)
-        // so dashboard loads don't burst external API rate limits across all unscanned cards.
+        // Auto-load intelligence for newly added domains (<60s) or legacy cached rows
+        // missing SSL / for-sale fields or still holding retired APIVoid v1 404 errors.
         const createdMs = new Date(target.created_at).getTime();
         const isNewlyAdded = !Number.isNaN(createdMs) && Date.now() - createdMs < 60_000;
-        if (!data && isNewlyAdded && !autoLoadedRef.current) {
+        const isStaleLegacyIntel = Boolean(
+          data && (
+            !data.ssl_info ||
+            data.parked_check?.is_for_sale === undefined ||
+            /APIVoid error 404/i.test(data.parked_check?.error ?? '')
+          ),
+        );
+        if (((!data && isNewlyAdded) || isStaleLegacyIntel) && !autoLoadedRef.current) {
           setIntelLoading(true);
           try {
-            const fresh = await lookupDomainIntel(target);
+            const fresh = await lookupDomainIntel(target, { force: isStaleLegacyIntel });
             autoLoadedRef.current = true;
             if (active) {
               setIntel(fresh);
@@ -286,22 +298,63 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
         </div>
         <div className="rounded-lg bg-slate-950/40 p-3">
           <div className="flex items-center gap-1 text-xs text-slate-500">
-            <ShieldCheck className="h-3 w-3" />
+            {sslState.kind === 'active' ? (
+              <ShieldCheck className="h-3.5 w-3.5 text-accent-400" />
+            ) : sslState.kind === 'expiring_soon' ? (
+              <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+            ) : sslState.kind === 'expired' ? (
+              <ShieldOff className="h-3.5 w-3.5 text-error-400" />
+            ) : sslState.kind === 'no_ssl' ? (
+              <ShieldAlert className="h-3.5 w-3.5 text-amber-400/80" />
+            ) : sslState.kind === 'failed' ? (
+              <AlertTriangle className="h-3.5 w-3.5 text-slate-400" />
+            ) : (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" />
+            )}
             <span>SSL</span>
           </div>
-          <p
-            className={`mt-1 text-sm font-medium tabular-nums ${
-              ssl.status === 'ok'
-                ? 'text-accent-400'
-                : ssl.status === 'warning'
-                ? 'text-warning-400'
-                : ssl.status === 'expired'
-                ? 'text-error-400'
-                : 'text-slate-400'
-            }`}
-          >
-            {ssl.label}
-          </p>
+          <div className="mt-1">
+            <span
+              className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-semibold leading-tight ${
+                sslState.kind === 'active'
+                  ? 'bg-accent-500/15 text-accent-600 dark:text-accent-400'
+                  : sslState.kind === 'expiring_soon'
+                  ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                  : sslState.kind === 'expired'
+                  ? 'bg-error-500/15 text-error-600 dark:text-error-400'
+                  : sslState.kind === 'no_ssl'
+                  ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300/90 ring-1 ring-amber-500/20'
+                  : 'bg-slate-500/15 text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {sslState.badge}
+            </span>
+            <div className="mt-1 flex items-center justify-between gap-1 text-[11px] leading-snug">
+              <span
+                className={`truncate tabular-nums ${
+                  sslState.kind === 'active'
+                    ? 'text-accent-500 dark:text-accent-400 font-medium'
+                    : sslState.kind === 'expiring_soon'
+                    ? 'text-amber-500 dark:text-amber-300 font-medium'
+                    : sslState.kind === 'expired'
+                    ? 'text-error-500 dark:text-error-400 font-medium'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+                title={sslState.errorDetail ?? sslState.subtext}
+              >
+                {sslState.subtext}
+              </span>
+              {sslState.kind === 'failed' && (
+                <button
+                  type="button"
+                  onClick={runIntelLookup}
+                  className="shrink-0 font-semibold text-primary-400 hover:underline"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -386,6 +439,70 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
 
             {expanded && (
               <div className="mt-3 space-y-2 rounded-lg bg-slate-950/40 p-3">
+                {/* SSL/TLS detailed quick view */}
+                <div>
+                  <div className="text-xs font-semibold text-slate-400 mb-1">SSL / TLS Certificate</div>
+                  {sslState.kind === 'no_ssl' ? (
+                    <div className="flex items-center gap-1.5 rounded-md border border-amber-500/20 bg-amber-500/5 px-2.5 py-1.5 text-xs text-amber-300/90">
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                      <span>No SSL Issued — No SSL certificate detected.</span>
+                    </div>
+                  ) : sslState.kind === 'failed' ? (
+                    <div className="flex items-center justify-between gap-2 rounded-md border border-slate-700 bg-slate-900/60 px-2.5 py-1.5 text-xs text-slate-400">
+                      <span className="truncate">{sslState.errorDetail ?? 'SSL inspection failed.'}</span>
+                      <button type="button" onClick={runIntelLookup} className="shrink-0 font-semibold text-primary-400 hover:underline">
+                        Retry
+                      </button>
+                    </div>
+                  ) : intel.ssl_info?.found ? (
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
+                      <span className="text-slate-500">Verification</span>
+                      <span className="text-slate-200 font-medium text-right">{intel.ssl_info.status}</span>
+                      {(intel.ssl_info.issuer?.organization || intel.ssl_info.issuer?.common_name) && (
+                        <>
+                          <span className="text-slate-500">Issuer</span>
+                          <span className="text-slate-300 truncate text-right">{intel.ssl_info.issuer.organization || intel.ssl_info.issuer.common_name}</span>
+                        </>
+                      )}
+                      {intel.ssl_info.valid_from && (
+                        <>
+                          <span className="text-slate-500">Valid From</span>
+                          <span className="text-slate-300 font-mono text-right">{formatTimestampShort(intel.ssl_info.valid_from, timeZone)}</span>
+                        </>
+                      )}
+                      {intel.ssl_info.valid_to && (
+                        <>
+                          <span className="text-slate-500">Expires</span>
+                          <span className="text-slate-300 font-mono text-right">{formatTimestampShort(intel.ssl_info.valid_to, timeZone)}</span>
+                        </>
+                      )}
+                      {sslState.daysLeft !== null && (
+                        <>
+                          <span className="text-slate-500">Remaining</span>
+                          <span className="text-slate-300 tabular-nums text-right">{sslState.daysLeft} day{sslState.daysLeft === 1 ? '' : 's'}</span>
+                        </>
+                      )}
+                      {(intel.ssl_info.subject?.common_name || intel.ssl_info.alternative_names?.[0]) && (
+                        <>
+                          <span className="text-slate-500">Hostname</span>
+                          <span className="text-slate-300 font-mono truncate text-right">
+                            {intel.ssl_info.subject?.common_name || intel.ssl_info.alternative_names?.[0]}
+                          </span>
+                        </>
+                      )}
+                      {(intel.ssl_info.key_algorithm || intel.ssl_info.signature_type) && (
+                        <>
+                          <span className="text-slate-500">Crypto / TLS</span>
+                          <span className="text-slate-300 truncate text-right">
+                            {[intel.ssl_info.key_algorithm, intel.ssl_info.key_size ? `${intel.ssl_info.key_size}b` : null, intel.ssl_info.signature_type].filter(Boolean).join(' · ')}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-xs text-slate-500">{sslState.badge} — {sslState.subtext}</div>
+                  )}
+                </div>
                 {/* DNS quick view */}
                 {intel.dns_records && (
                   <div>

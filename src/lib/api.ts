@@ -1,4 +1,4 @@
-import { supabase, type Domain, type DomainIntel, type BrandAbuseAlert, type CveFinding, type BrandKeyword, type BrandWatchDomain, type BrandWatchRun, type SupportTicket, type TicketMessage, type TicketPriority, type TicketStatus, type EmailAlert, type FounderProfile, type Profile, type MembershipStatus } from '@/lib/supabase';
+import { supabase, type Domain, type DomainIntel, type BrandAbuseAlert, type CveFinding, type BrandKeyword, type BrandWatchDomain, type BrandWatchRun, type SupportTicket, type TicketMessage, type TicketPriority, type TicketStatus, type EmailAlert, type MonitoringIncident, type IncidentEvent, type FounderProfile, type Profile, type MembershipStatus } from '@/lib/supabase';
 import { normalizeUrl, normalizeDomainName } from '@/lib/format';
 
 export function userFacingError(error: unknown, fallback = 'Something went wrong. Please try again.'): string {
@@ -48,9 +48,59 @@ function normalizeOptionalEmail(rawEmail?: string | null): string | null {
   return trimmed;
 }
 
+async function recordUserMonitoringActivity(params: {
+  userId: string;
+  domainId?: string | null;
+  domainName: string;
+  eventType: string;
+  title: string;
+  details?: Record<string, unknown>;
+  alertType?: string;
+  subject?: string;
+  recipient?: string | null;
+}): Promise<void> {
+  try {
+    await supabase.from('incident_events').insert({
+      user_id: params.userId,
+      domain_id: params.domainId ?? null,
+      domain_name: params.domainName,
+      event_type: params.eventType,
+      title: params.title,
+      details: params.details ?? null,
+    });
+    if (params.alertType && params.subject) {
+      await supabase.from('email_alerts').insert({
+        user_id: params.userId,
+        domain_id: params.domainId ?? null,
+        domain_name: params.domainName,
+        alert_type: params.alertType,
+        subject: params.subject,
+        recipient: params.recipient ?? null,
+        sent_ok: true,
+        delivery_status: 'delivered',
+        error: null,
+      });
+    }
+  } catch {
+    // Audit logging must never block core domain CRUD
+  }
+}
+
+export class DuplicateDomainError extends Error {
+  readonly domainName: string;
+  constructor(domainName: string, email?: string | null) {
+    super(`You are already monitoring ${domainName} in your account (${email ?? 'current user'}).`);
+    this.name = 'DuplicateDomainError';
+    this.domainName = domainName;
+  }
+}
+
 export async function addDomain(rawUrl: string, alertEmail?: string | null): Promise<Domain> {
   const normalizedAlertEmail = normalizeOptionalEmail(alertEmail);
   const trimmed = rawUrl.trim();
+  if (!trimmed || /\s/.test(trimmed)) {
+    throw new Error('Enter a valid domain such as example.com.');
+  }
   const url = normalizeUrl(trimmed);
   let parsed: URL;
   try {
@@ -80,7 +130,16 @@ export async function addDomain(rawUrl: string, alertEmail?: string | null): Pro
 
   if (existingErr) throw existingErr;
   if (existing) {
-    throw new Error(`You are already monitoring ${name} in your account (${user.email ?? 'current user'}).`);
+    await recordUserMonitoringActivity({
+      userId: user.id,
+      domainId: existing.id,
+      domainName: name,
+      eventType: 'domain_duplicate',
+      title: `Duplicate submission skipped — ${name} is already monitored`,
+      alertType: 'domain_duplicate',
+      subject: `[DomainPulses] Already Monitored – ${name}`,
+    });
+    throw new DuplicateDomainError(name, user.email);
   }
 
   const insertPayload: { name: string; url: string; alert_email?: string | null } = {
@@ -99,7 +158,15 @@ export async function addDomain(rawUrl: string, alertEmail?: string | null): Pro
 
   if (error) {
     if (error.code === '23505') {
-      throw new Error(`You are already monitoring ${name} in your account (${user.email ?? 'current user'}).`);
+      await recordUserMonitoringActivity({
+        userId: user.id,
+        domainName: name,
+        eventType: 'domain_duplicate',
+        title: `Duplicate submission skipped — ${name} is already monitored`,
+        alertType: 'domain_duplicate',
+        subject: `[DomainPulses] Already Monitored – ${name}`,
+      });
+      throw new DuplicateDomainError(name, user.email);
     }
     throw error;
   }
@@ -107,30 +174,58 @@ export async function addDomain(rawUrl: string, alertEmail?: string | null): Pro
   if (data.user_id && data.user_id !== user.id) {
     throw new Error('Domain ownership verification failed.');
   }
-  return data as Domain;
+
+  const saved = data as Domain;
+  await recordUserMonitoringActivity({
+    userId: user.id,
+    domainId: saved.id,
+    domainName: saved.name,
+    eventType: 'domain_added',
+    title: `Domain added to monitoring: ${saved.name}`,
+    details: { url: saved.url },
+    alertType: 'domain_added',
+    subject: `[DomainPulses] Domain Added – ${saved.name}`,
+    recipient: saved.alert_email ?? user.email ?? null,
+  });
+  return saved;
 }
 
 export interface BulkAddResult {
+  totalSubmitted: number;
   added: string[];
   addedDomains: Domain[];
+  alreadyMonitored: string[];
+  batchDuplicates: string[];
   failed: Array<{ name: string; error: string }>;
+  totalMonitoredAfter: number;
 }
 
 export async function addDomainsBulk(rawUrls: string[]): Promise<BulkAddResult> {
-  const result: BulkAddResult = { added: [], addedDomains: [], failed: [] };
+  const entries = rawUrls.map((s) => s.trim()).filter(Boolean);
+  const result: BulkAddResult = {
+    totalSubmitted: entries.length,
+    added: [],
+    addedDomains: [],
+    alreadyMonitored: [],
+    batchDuplicates: [],
+    failed: [],
+    totalMonitoredAfter: 0,
+  };
   const seen = new Set<string>();
 
-  for (const raw of rawUrls) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
+  for (const trimmed of entries) {
+    if (/\s/.test(trimmed)) {
+      result.failed.push({ name: trimmed, error: 'Enter a valid domain such as example.com.' });
+      continue;
+    }
     const url = normalizeUrl(trimmed);
     const name = normalizeDomainName(url);
-    if (!name) {
+    if (!name || !name.includes('.') || !/^[a-z0-9.-]+$/.test(name)) {
       result.failed.push({ name: trimmed, error: 'Enter a valid domain such as example.com.' });
       continue;
     }
     if (seen.has(name)) {
-      result.failed.push({ name, error: 'Duplicate domain in this submission.' });
+      result.batchDuplicates.push(name);
       continue;
     }
     seen.add(name);
@@ -140,16 +235,38 @@ export async function addDomainsBulk(rawUrls: string[]): Promise<BulkAddResult> 
       result.added.push(name);
       result.addedDomains.push(inserted);
     } catch (err) {
-      result.failed.push({ name, error: userFacingError(err, 'Could not add this domain.') });
+      if (err instanceof DuplicateDomainError) {
+        result.alreadyMonitored.push(err.domainName);
+      } else {
+        result.failed.push({ name, error: userFacingError(err, 'Could not add this domain.') });
+      }
     }
+  }
+
+  try {
+    const userDomains = await fetchDomains();
+    result.totalMonitoredAfter = userDomains.length;
+  } catch {
+    result.totalMonitoredAfter = result.added.length;
   }
 
   return result;
 }
 
 export async function deleteDomain(id: string): Promise<void> {
+  const { data: { user } } = await supabase.auth.getUser();
+  const { data: target } = await supabase.from('domains').select('name').eq('id', id).maybeSingle();
   const { error } = await supabase.from('domains').delete().eq('id', id);
   if (error) throw error;
+  if (user && target?.name) {
+    await recordUserMonitoringActivity({
+      userId: user.id,
+      domainId: null,
+      domainName: target.name,
+      eventType: 'domain_removed',
+      title: `Domain removed from monitoring: ${target.name}`,
+    });
+  }
 }
 
 export async function updateDomainAlertEmail(domainId: string, alertEmail: string | null): Promise<Domain> {
@@ -168,8 +285,19 @@ export async function updateDomainAlertEmail(domainId: string, alertEmail: strin
 }
 
 export async function toggleDomain(id: string, enabled: boolean): Promise<void> {
+  const { data: { user } } = await supabase.auth.getUser();
+  const { data: target } = await supabase.from('domains').select('name').eq('id', id).maybeSingle();
   const { error } = await supabase.from('domains').update({ enabled }).eq('id', id);
   if (error) throw error;
+  if (user && target?.name) {
+    await recordUserMonitoringActivity({
+      userId: user.id,
+      domainId: id,
+      domainName: target.name,
+      eventType: enabled ? 'monitoring_resumed' : 'monitoring_paused',
+      title: `Monitoring ${enabled ? 'resumed' : 'paused'} for ${target.name}`,
+    });
+  }
 }
 
 export async function fetchDomains(): Promise<Domain[]> {
@@ -533,16 +661,67 @@ export async function updateTicketStatus(ticketId: string, status: TicketStatus,
   if (error) throw error;
 }
 
-// ---------- Email alert log (admin dashboard) ----------
+// ---------- Email alerts, monitoring incidents & screenshot evidence ----------
 
-export async function fetchEmailAlerts(): Promise<EmailAlert[]> {
-  const { data, error } = await supabase
+export async function fetchEmailAlerts(allUsers = false): Promise<EmailAlert[]> {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return [];
+  let q = supabase
     .from('email_alerts')
     .select('*')
     .order('created_at', { ascending: false })
-    .limit(200);
+    .limit(300);
+  if (!allUsers) {
+    q = q.eq('user_id', user.id);
+  }
+  const { data, error } = await q;
   if (error) throw error;
   return (data ?? []) as EmailAlert[];
+}
+
+export async function fetchMonitoringIncidents(allUsers = false): Promise<MonitoringIncident[]> {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return [];
+  let q = supabase
+    .from('monitoring_incidents')
+    .select('*')
+    .order('detected_at', { ascending: false })
+    .limit(150);
+  if (!allUsers) {
+    q = q.eq('user_id', user.id);
+  }
+  const { data, error } = await q;
+  if (error) throw error;
+  return (data ?? []) as MonitoringIncident[];
+}
+
+export async function fetchIncidentEvents(incidentId?: string, allUsers = false): Promise<IncidentEvent[]> {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return [];
+  let q = supabase
+    .from('incident_events')
+    .select('*')
+    .order('created_at', { ascending: incidentId ? true : false })
+    .limit(incidentId ? 100 : 300);
+  if (!allUsers) {
+    q = q.eq('user_id', user.id);
+  }
+  if (incidentId) {
+    q = q.eq('incident_id', incidentId);
+  }
+  const { data, error } = await q;
+  if (error) throw error;
+  return (data ?? []) as IncidentEvent[];
+}
+
+export async function getIncidentScreenshotSignedUrl(path: string): Promise<string | null> {
+  const trimmed = path.trim();
+  if (!trimmed) return null;
+  const { data, error } = await supabase.storage
+    .from('incident-screenshots')
+    .createSignedUrl(trimmed, 3600);
+  if (error) return null;
+  return data?.signedUrl ?? null;
 }
 
 // ---------- Profiles / membership (admin) ----------

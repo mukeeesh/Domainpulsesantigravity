@@ -25,3 +25,4 @@ dist-ssr
 !.env.example
 supabase/.env
 supabase/.temp
+.netlify

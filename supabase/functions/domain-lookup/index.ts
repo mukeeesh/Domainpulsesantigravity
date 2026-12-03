@@ -1703,11 +1703,14 @@ Deno.serve(async (req: Request) => {
         const cached = cachedRow as Record<string, unknown>;
         const updatedMs = typeof cached.updated_at === "string" ? new Date(cached.updated_at).getTime() : 0;
         const cachedRep = cached.reputation as Reputation | null;
+        const cachedParked = cached.parked_check as { is_for_sale?: boolean; error?: string | null } | null;
         const hasValidCache =
           Date.now() - updatedMs < CACHE_TTL_MS &&
           Boolean(cachedRep) &&
           cachedRep?.error === null &&
-          Boolean(cached.ssl_info);
+          Boolean(cached.ssl_info) &&
+          cachedParked?.is_for_sale !== undefined &&
+          !/APIVoid error 404/i.test(cachedParked?.error ?? "");
 
         if (hasValidCache) {
           const derived = deriveClassification(cachedRep!);

@@ -6,7 +6,8 @@ import { buildCveRows, rowsToCsv, rowsToXlsx, downloadFile } from '@/lib/cveExpo
 import { DomainIntelPanel } from '@/components/DomainIntelPanel';
 import { ReputationBadgeBadge, ReputationReportModal } from '@/components/ReputationBadge';
 import { deriveReputationBadge } from '@/lib/reputation';
-import { formatRelativeTime, formatResponseTime, formatSSLExpiry, getUptimePercentage, formatTimestampShort, computeDowntimePeriods, formatDuration } from '@/lib/format';
+import { formatRelativeTime, formatResponseTime, getUptimePercentage, formatTimestampShort, computeDowntimePeriods, formatDuration } from '@/lib/format';
+import { deriveSslDisplayState } from '@/lib/sslDisplay';
 import { useApp } from '@/lib/theme';
 
 interface DomainDetailProps {
@@ -177,7 +178,10 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
   const is403 = domain.last_status_code === 403;
 
   const uptime = useMemo(() => getUptimePercentage(checks), [checks]);
-  const ssl = useMemo(() => formatSSLExpiry(domain.ssl_expires_at), [domain.ssl_expires_at]);
+  const sslState = useMemo(
+    () => deriveSslDisplayState(domain, headerIntel, { loading: repScanning, error: repScanError, timeZone }),
+    [domain, headerIntel, repScanning, repScanError, timeZone],
+  );
 
   const avgResponseTime = useMemo(() => {
     const valid = checks.filter((c) => c.response_time_ms !== null);
@@ -285,13 +289,13 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
             <MetricTile
               icon={<ShieldCheck className="h-4 w-4" />}
               label="SSL"
-              value={ssl.label}
+              value={sslState.daysLeft !== null ? `${sslState.badge} (${sslState.subtext})` : sslState.badge}
               valueColor={
-                ssl.status === 'ok'
+                sslState.kind === 'active'
                   ? 'text-accent-400'
-                  : ssl.status === 'warning'
-                  ? 'text-warning-400'
-                  : ssl.status === 'expired'
+                  : sslState.kind === 'expiring_soon' || sslState.kind === 'no_ssl'
+                  ? 'text-amber-400'
+                  : sslState.kind === 'expired'
                   ? 'text-error-400'
                   : 'text-slate-400'
               }
