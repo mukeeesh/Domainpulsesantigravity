@@ -55,6 +55,56 @@ const SCREENSHOT_PROVIDER_LABELS: Record<string, string> = {
   none: 'Not configured',
 };
 
+function formatFailureReasonDisplay(inc: MonitoringIncident): {
+  reclassified4xx: boolean;
+  label: string;
+} {
+  const raw = (inc.failure_reason ?? '').trim();
+  const is4xx = inc.http_status !== null && inc.http_status >= 400 && inc.http_status < 500;
+  const isReclassified =
+    inc.status === 'RESOLVED' &&
+    (/HTTP 4xx proves server is reachable|reclassified from downtime/i.test(raw) || is4xx);
+  if (isReclassified) {
+    return {
+      reclassified4xx: true,
+      label: inc.http_status !== null
+        ? `HTTP ${inc.http_status} — Host reachable (reclassified from downtime)`
+        : 'Host reachable (reclassified from downtime)',
+    };
+  }
+  return {
+    reclassified4xx: false,
+    label: inc.http_status !== null
+      ? `HTTP ${inc.http_status}${raw ? ` — ${raw}` : ''}`
+      : raw || 'Connection failure',
+  };
+}
+
+function formatTransitionDisplay(inc: MonitoringIncident): {
+  prevPart: string;
+  endState: string;
+} {
+  const prevStatus = inc.previous_status ?? 'UP';
+  const prevPart = inc.previous_http_status !== null && inc.previous_http_status !== undefined
+    ? `${prevStatus} (HTTP ${inc.previous_http_status})`
+    : prevStatus;
+  const is4xx = inc.http_status !== null && inc.http_status >= 400 && inc.http_status < 500;
+  const endState = inc.status === 'OPEN'
+    ? (inc.new_status ?? 'DOWN')
+    : is4xx
+    ? `REACHABLE (HTTP ${inc.http_status})`
+    : 'RECOVERED';
+  return { prevPart, endState };
+}
+
+function formatScreenshotFailureText(err: string | null): string {
+  if (!err) return 'Target website was unreachable or screenshot capture infrastructure is unavailable.';
+  if (/Screenshot microservice not configured/i.test(err)) {
+    return 'Screenshot provider not configured yet (set SCREENSHOTONE_ACCESS_KEY in Supabase Edge Function Secrets).';
+  }
+  return err;
+}
+
 function matchesDateFilter(iso: string, dateFilter: DateFilter): boolean {
   if (dateFilter === 'all') return true;
   const ms = new Date(iso).getTime();
@@ -490,10 +540,8 @@ export function EmailAlertsDashboard({
                 : 'queued';
               const elapsedSec = inc.duration_seconds ?? Math.max(1, Math.round((Date.now() - new Date(inc.detected_at).getTime()) / 1000));
               const prevStatus = inc.previous_status ?? 'UP';
-              const currStatus = inc.status === 'OPEN' ? (inc.new_status ?? 'DOWN') : 'RECOVERED';
-              const failureText = inc.http_status !== null
-                ? `HTTP ${inc.http_status}${inc.failure_reason ? ` — ${inc.failure_reason}` : ''}`
-                : inc.failure_reason ?? 'Connection failure';
+              const { endState } = formatTransitionDisplay(inc);
+              const failureInfo = formatFailureReasonDisplay(inc);
               return (
                 <tr key={inc.id} className="dark:bg-slate-900/50 bg-white">
                   <td className="px-4 py-3 text-xs">
@@ -506,14 +554,19 @@ export function EmailAlertsDashboard({
                     <span className={`inline-flex rounded px-2 py-0.5 text-[11px] font-bold ${
                       inc.status === 'OPEN' ? 'bg-error-500/15 text-error-400' : 'bg-accent-500/15 text-accent-400'
                     }`}>
-                      {currStatus}
+                      {endState}
                     </span>
                   </td>
                   <td className="px-4 py-3 font-mono text-xs dark:text-slate-300 text-slate-700 whitespace-nowrap">
                     {inc.previous_http_status !== null && inc.previous_http_status !== undefined ? `HTTP ${inc.previous_http_status}` : '—'}
                   </td>
                   <td className="px-4 py-3 text-xs max-w-[200px]">
-                    <div className="truncate text-error-400" title={failureText}>{failureText}</div>
+                    <div
+                      className={`truncate ${failureInfo.reclassified4xx ? 'text-accent-400' : 'text-error-400'}`}
+                      title={failureInfo.label}
+                    >
+                      {failureInfo.label}
+                    </div>
                   </td>
                   <td className="px-4 py-3 text-xs dark:text-slate-400 text-slate-500 whitespace-nowrap">
                     {formatTimestamp(inc.detected_at, timeZone)}
@@ -647,7 +700,7 @@ export function EmailAlertsDashboard({
                   <div className="font-semibold text-amber-400">
                     Screenshot Capture Failed ({inc.screenshot_status})
                   </div>
-                  <p>{inc.screenshot_error ?? 'Target website was unreachable or screenshot capture infrastructure is unavailable.'}</p>
+                  <p>{formatScreenshotFailureText(inc.screenshot_error)}</p>
                   <p className="text-[11px] dark:text-slate-500 text-slate-500">
                     Diagnostics preserved: HTTP {inc.http_status ?? 'N/A'} · DNS: {inc.dns_status ?? 'N/A'} · TLS: {inc.tls_status ?? 'N/A'}
                   </p>
@@ -1217,26 +1270,41 @@ function IncidentDetailModal({
         </div>
 
         <div className="p-6 space-y-5 text-xs">
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-            <DiagTile label="Transition" value={`${incident.previous_status ?? 'UP'} (${incident.previous_http_status ?? '—'}) → ${incident.status === 'OPEN' ? (incident.new_status ?? 'DOWN') : 'RECOVERED'}`} />
-            <DiagTile label="Detected At" value={`${formatTimestamp(incident.detected_at, timeZone)} ${timeZone.id}`} />
-            <DiagTile label="Last HTTP 200 Check" value={incident.last_success_at ? formatTimestamp(incident.last_success_at, timeZone) : 'Never recorded'} />
-            <DiagTile label="Failure Response" value={incident.http_status !== null ? `HTTP ${incident.http_status}` : 'Unavailable'} />
-            <DiagTile label="DNS / TLS" value={`${incident.dns_status ?? 'Unavailable'} · ${incident.tls_status ?? 'Unavailable'}`} />
-            <DiagTile label="Duration" value={incident.duration_seconds !== null ? formatDuration(incident.duration_seconds) : 'Ongoing'} />
-            <DiagTile label="Screenshot Provider" value={SCREENSHOT_PROVIDER_LABELS[incident.screenshot_provider ?? 'none'] ?? incident.screenshot_provider ?? 'Not configured'} />
-            <DiagTile label="Screenshot Requested" value={incident.screenshot_requested_at ? formatTimestamp(incident.screenshot_requested_at, timeZone) : '—'} />
-            <DiagTile label="Screenshot Completed" value={(incident.screenshot_completed_at || incident.screenshot_captured_at) ? formatTimestamp(incident.screenshot_completed_at ?? incident.screenshot_captured_at, timeZone) : '—'} />
-          </div>
+          {(() => {
+            const trDisp = formatTransitionDisplay(incident);
+            const failureDisp = incident.failure_reason ? formatFailureReasonDisplay(incident) : null;
+            return (
+              <>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                  <DiagTile label="Transition" value={`${trDisp.prevPart} → ${trDisp.endState}`} />
+                  <DiagTile label="Detected At" value={`${formatTimestamp(incident.detected_at, timeZone)} ${timeZone.id}`} />
+                  <DiagTile label="Last HTTP 200 Check" value={incident.last_success_at ? formatTimestamp(incident.last_success_at, timeZone) : 'Never recorded'} />
+                  <DiagTile label="Failure Response" value={incident.http_status !== null ? `HTTP ${incident.http_status}` : 'Unavailable'} />
+                  <DiagTile label="DNS / TLS" value={`${incident.dns_status ?? 'Unavailable'} · ${incident.tls_status ?? 'Unavailable'}`} />
+                  <DiagTile label="Duration" value={incident.duration_seconds !== null ? formatDuration(incident.duration_seconds) : 'Ongoing'} />
+                  <DiagTile label="Screenshot Provider" value={SCREENSHOT_PROVIDER_LABELS[incident.screenshot_provider ?? 'none'] ?? incident.screenshot_provider ?? 'Not configured'} />
+                  <DiagTile label="Screenshot Requested" value={incident.screenshot_requested_at ? formatTimestamp(incident.screenshot_requested_at, timeZone) : '—'} />
+                  <DiagTile label="Screenshot Completed" value={(incident.screenshot_completed_at || incident.screenshot_captured_at) ? formatTimestamp(incident.screenshot_completed_at ?? incident.screenshot_captured_at, timeZone) : '—'} />
+                </div>
 
-          {incident.failure_reason && (
-            <div className="rounded-xl border border-error-500/20 bg-error-500/10 px-4 py-3 text-error-400">
-              <div className="font-semibold flex items-center gap-1.5">
-                <ShieldAlert className="h-3.5 w-3.5" /> Failure Reason
-              </div>
-              <p className="mt-1">{incident.failure_reason}</p>
-            </div>
-          )}
+                {failureDisp && (
+                  <div
+                    className={`rounded-xl border px-4 py-3 ${
+                      failureDisp.reclassified4xx
+                        ? 'border-accent-500/20 bg-accent-500/10 text-accent-400'
+                        : 'border-error-500/20 bg-error-500/10 text-error-400'
+                    }`}
+                  >
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <ShieldAlert className="h-3.5 w-3.5" />
+                      {failureDisp.reclassified4xx ? 'Reachability Classification' : 'Failure Reason'}
+                    </div>
+                    <p className="mt-1">{failureDisp.label}</p>
+                  </div>
+                )}
+              </>
+            );
+          })()}
 
           <div>
             <h4 className="mb-2 flex items-center gap-1.5 text-sm font-semibold dark:text-white text-slate-900">
@@ -1295,7 +1363,7 @@ function IncidentDetailModal({
               </div>
             ) : (
               <div className="rounded-xl border dark:border-slate-800 dark:bg-slate-950/60 border-slate-200 bg-slate-50 p-3 dark:text-slate-400 text-slate-600">
-                <strong>Screenshot Capture Failed</strong> ({incident.screenshot_status}) — {incident.screenshot_error ?? 'No screenshot available.'}
+                <strong>Screenshot Capture Failed</strong> ({incident.screenshot_status}) — {formatScreenshotFailureText(incident.screenshot_error)}
               </div>
             )}
           </div>
