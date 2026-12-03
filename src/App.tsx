@@ -8,6 +8,7 @@ import {
 import type { Domain, DomainIntel } from '@/lib/supabase';
 import { fetchDomains, deleteDomain, toggleDomain, runChecks, addDomainsBulk, runBulkDomainLookups, fetchCveFindings, lookupDomainIntel, getAlertEmail, setAlertEmail, sendTestAlertEmail, type BulkAddResult } from '@/lib/api';
 import { buildCveRows, rowsToCsv, rowsToXlsx, downloadFile } from '@/lib/cveExport';
+import { getNextNewlyAddedExpiryMs, isConfirmedOffline, isNewlyAddedWithin24h, isTransportReachable } from '@/lib/domainStatus';
 import { useApp, TIME_ZONES, type TimeZoneId } from '@/lib/theme';
 import { formatTimestamp } from '@/lib/format';
 import { StatsOverview } from '@/components/StatsOverview';
@@ -295,7 +296,7 @@ function Dashboard() {
   const [bulkResult, setBulkResult] = useState<BulkAddResult | null>(null);
   const [bulkLookupStats, setBulkLookupStats] = useState<{ total: number; completed: number; failed: number } | null>(null);
   const [showBulkSummary, setShowBulkSummary] = useState(false);
-  const [newlyAddedIds, setNewlyAddedIds] = useState<Set<string>>(new Set());
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const load = useCallback(async () => {
     setError(null);
@@ -433,13 +434,7 @@ function Dashboard() {
   }, []);
 
   const handleDomainAdded = useCallback(async (domain?: Domain) => {
-    if (domain) {
-      setNewlyAddedIds((prev) => {
-        const next = new Set(prev);
-        next.add(domain.id);
-        return next;
-      });
-    }
+    setNowMs(Date.now());
     await load();
     if (domain) {
       setCheckMessage(`Added ${domain.name} to monitoring — running initial availability & intelligence checks.`);
@@ -472,11 +467,7 @@ function Dashboard() {
       setShowBulkSummary(true);
       if (result.added.length > 0) {
         setBulkInput('');
-        setNewlyAddedIds((prev) => {
-          const next = new Set(prev);
-          result.addedDomains.forEach((d) => next.add(d.id));
-          return next;
-        });
+        setNowMs(Date.now());
       }
       const refreshedDomains = await fetchDomains();
       setDomains(refreshedDomains);
@@ -528,26 +519,35 @@ function Dashboard() {
     });
   };
 
+  // Automatically transition domains out of the strict 24-hour Newly Added window without requiring refresh
+  useEffect(() => {
+    const interval = setInterval(() => setNowMs(Date.now()), 30_000);
+    const nextExpiry = getNextNewlyAddedExpiryMs(domains, nowMs);
+    let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+    if (nextExpiry !== null) {
+      const waitMs = Math.max(500, Math.min(nextExpiry - nowMs + 250, 2_147_483_647));
+      expiryTimer = setTimeout(() => setNowMs(Date.now()), waitMs);
+    }
+    return () => {
+      clearInterval(interval);
+      if (expiryTimer) clearTimeout(expiryTimer);
+    };
+  }, [domains, nowMs]);
+
   const isParkedOrForSale = (d: Domain): boolean =>
     d.is_parked === true ||
     /for sale|marketplace|dan\.com|afternic|sedo|hugedomains|expireddomains|parked/i.test(d.parked_reason ?? '');
 
-  const isNewlyAddedDomain = (d: Domain): boolean => {
-    if (newlyAddedIds.has(d.id)) return true;
-    const ms = new Date(d.created_at).getTime();
-    return !Number.isNaN(ms) && Date.now() - ms < 15 * 60_000;
-  };
-
-  const newlyAddedCount = domains.filter(isNewlyAddedDomain).length;
+  const newlyAddedCount = domains.filter((d) => isNewlyAddedWithin24h(d, nowMs)).length;
 
   const filtered = domains
     .filter((d) => {
       if (search && !d.name.toLowerCase().includes(search.toLowerCase())) return false;
-      if (filter === 'up') return d.last_status === 'up';
-      if (filter === 'down') return d.last_status === 'down';
+      if (filter === 'up') return isTransportReachable(d);
+      if (filter === 'down') return isConfirmedOffline(d);
       if (filter === 'paused') return !d.enabled;
       if (filter === 'parked') return isParkedOrForSale(d);
-      if (filter === 'newly_added') return isNewlyAddedDomain(d);
+      if (filter === 'newly_added') return isNewlyAddedWithin24h(d, nowMs);
       return true;
     })
     .sort((a, b) => Number(isParkedOrForSale(b)) - Number(isParkedOrForSale(a)));
@@ -611,9 +611,9 @@ function Dashboard() {
     }
   };
 
-  const up = domains.filter((d) => d.last_status === 'up').length;
-  const down = domains.filter((d) => d.last_status === 'down').length;
-  const unknown = domains.filter((d) => d.last_status === 'unknown' || !d.last_status).length;
+  const up = domains.filter((d) => isTransportReachable(d)).length;
+  const down = domains.filter((d) => isConfirmedOffline(d)).length;
+  const unknown = domains.filter((d) => !isTransportReachable(d) && !isConfirmedOffline(d)).length;
 
   const lastCheckedLabel = useMemo(() => {
     const stamps = domains.map((d) => d.last_checked_at).filter(Boolean).sort();
@@ -1046,11 +1046,11 @@ function Dashboard() {
               <div className="flex flex-wrap items-center gap-2">
                 {([
                   { id: 'all', label: 'All' },
-                  { id: 'up', label: 'Up' },
-                  { id: 'down', label: 'Down' },
+                  { id: 'up', label: 'Reachable' },
+                  { id: 'down', label: 'Offline' },
                   { id: 'paused', label: 'Paused' },
                   { id: 'parked', label: 'Parked' },
-                  { id: 'newly_added', label: newlyAddedCount > 0 ? `Newly Added (${newlyAddedCount})` : 'Newly Added' },
+                  { id: 'newly_added', label: newlyAddedCount > 0 ? `Newly Added 24h (${newlyAddedCount})` : 'Newly Added (24h)' },
                 ] as const).map((f) => (
                   <button
                     key={f.id}

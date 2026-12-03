@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { MoreVertical, Clock, Zap, ShieldCheck, ExternalLink, Building2, Calendar, ShieldAlert, ChevronDown, ChevronUp, Loader2, RefreshCw, ShieldOff, Ban, X, Tag, AlertTriangle } from 'lucide-react';
+import { MoreVertical, Clock, Zap, ShieldCheck, ExternalLink, Building2, Calendar, ShieldAlert, ChevronDown, ChevronUp, Loader2, RefreshCw, ShieldOff, X, Tag, AlertTriangle } from 'lucide-react';
 import type { Domain, DomainIntel } from '@/lib/supabase';
 import { fetchDomainIntel, lookupDomainIntel } from '@/lib/api';
 import { formatRelativeTime, formatResponseTime, formatTimestampShort } from '@/lib/format';
 import { deriveSslDisplayState } from '@/lib/sslDisplay';
+import { deriveDomainMonitorPresentation } from '@/lib/domainStatus';
 import { useApp } from '@/lib/theme';
 import { ReputationBadgeBadge, ReputationReportModal } from './ReputationBadge';
 import { deriveReputationBadge } from '@/lib/reputation';
@@ -49,13 +50,13 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
         setIntel(data);
 
         // Auto-load intelligence for newly added domains (<60s) or legacy cached rows
-        // missing SSL / for-sale fields or still holding retired APIVoid v1 404 errors.
+        // missing SSL / parked-check data or still holding retired APIVoid v1 404 errors.
         const createdMs = new Date(target.created_at).getTime();
         const isNewlyAdded = !Number.isNaN(createdMs) && Date.now() - createdMs < 60_000;
         const isStaleLegacyIntel = Boolean(
           data && (
             !data.ssl_info ||
-            data.parked_check?.is_for_sale === undefined ||
+            !data.parked_check ||
             /APIVoid error 404/i.test(data.parked_check?.error ?? '')
           ),
         );
@@ -114,7 +115,6 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
     }
   };
 
-  const is403 = domain.last_status_code === 403;
   const parkedInfo = intel?.parked_check;
   const parkedReasonText = parkedInfo?.reason ?? domain.parked_reason;
   const showForSale =
@@ -124,13 +124,7 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
   // parking servers happily serve HTTP 200 for "this domain is for sale" pages.
   const showParked = parkedInfo?.is_parked === true || (domain.is_parked === true && parkedInfo?.is_parked !== false);
 
-  const statusConfig = showParked || showForSale
-    ? { dot: 'bg-warning-500', glow: 'shadow-warning-500/50', label: showForSale && !showParked ? 'On Sale' : 'Parked', text: 'text-warning-400', bg: 'bg-warning-500/10' }
-    : domain.last_status === 'up'
-    ? { dot: 'bg-accent-500', glow: 'shadow-accent-500/50', label: 'Operational', text: 'text-accent-400', bg: 'bg-accent-500/10' }
-    : domain.last_status === 'down'
-    ? { dot: 'bg-error-500', glow: 'shadow-error-500/50', label: 'Offline', text: 'text-error-400', bg: 'bg-error-500/10' }
-    : { dot: 'bg-slate-500', glow: '', label: 'Pending', text: 'text-slate-400', bg: 'bg-slate-500/10' };
+  const monitor = deriveDomainMonitorPresentation(domain, { showParked, showForSale });
 
   const whois = intel?.whois;
   const rep = intel?.reputation;
@@ -158,19 +152,21 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
       <div className="flex items-start justify-between gap-2">
         <div className={`flex min-w-0 flex-1 items-start gap-2.5 ${onCheck ? 'pl-6' : ''}`}>
           <div className="relative mt-1.5 shrink-0">
-            <div className={`h-3 w-3 rounded-full ${statusConfig.dot} ${domain.last_status === 'down' ? 'animate-pulse-ring' : ''}`} />
-            {domain.last_status === 'up' && (
-              <div className={`absolute inset-0 h-3 w-3 rounded-full ${statusConfig.dot} opacity-40 blur-sm`} />
+            <div className={`h-3 w-3 rounded-full ${monitor.dot} ${monitor.isOffline ? 'animate-pulse-ring' : ''}`} />
+            {monitor.isHealthy && (
+              <div className={`absolute inset-0 h-3 w-3 rounded-full ${monitor.dot} opacity-40 blur-sm`} />
             )}
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <h3 className="break-words font-semibold leading-snug text-white" title={domain.name}>{domain.name}</h3>
-              <ReputationBadgeBadge
-                badge={repBadge}
-                size="sm"
-                onClick={() => setShowRepModal(true)}
-              />
+              {(repBadge === 'CLEAN' || repBadge === 'MALICIOUS' || repBadge === 'SUSPICIOUS') && (
+                <ReputationBadgeBadge
+                  badge={repBadge}
+                  size="sm"
+                  onClick={() => setShowRepModal(true)}
+                />
+              )}
               {showParked && (
                 <button
                   type="button"
@@ -201,9 +197,9 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
               )}
             </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-slate-500">
-              <span className={statusConfig.text}>{statusConfig.label}</span>
-              {domain.last_status_code && (
-                <span className={is403 ? 'font-medium text-error-400' : 'text-slate-600'}>· HTTP {domain.last_status_code}</span>
+              <span className={monitor.text}>{monitor.label}</span>
+              {monitor.httpLabel && (
+                <span className={monitor.isHealthy ? 'text-slate-500' : 'font-medium text-amber-400'}>· {monitor.httpLabel}</span>
               )}
             </div>
           </div>
@@ -258,22 +254,11 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
         </div>
       </div>
 
-      {(!domain.enabled || is403) && (
+      {!domain.enabled && (
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          {is403 && (
-            <div
-              className="inline-flex items-center gap-1 rounded-md bg-error-500/15 px-2 py-0.5 text-xs font-bold tracking-wide text-error-400 ring-1 ring-error-500/30"
-              title={domain.last_status === 'up' ? 'HTTP 403 – Forbidden: the site is live but blocks automated access' : 'HTTP 403 – Forbidden'}
-            >
-              <Ban className="h-3 w-3" />
-              HTTP 403 – Forbidden
-            </div>
-          )}
-          {!domain.enabled && (
-            <div className="inline-flex rounded-md bg-slate-500/10 px-2 py-0.5 text-xs font-medium text-slate-400">
-              Paused
-            </div>
-          )}
+          <div className="inline-flex rounded-md bg-slate-500/10 px-2 py-0.5 text-xs font-medium text-slate-400">
+            Paused
+          </div>
         </div>
       )}
 
@@ -640,20 +625,24 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
             <div className="mt-4 space-y-2 text-sm">
               <div className="flex items-center justify-between">
                 <span className="text-slate-400">Parked</span>
-                <span className={showParked ? 'font-medium text-warning-400' : 'text-slate-200'}>
-                  {showParked ? 'Yes' : 'No'}
+                <span className={showParked ? 'font-medium text-warning-400' : parkedInfo?.is_parked === false ? 'text-slate-200' : 'text-amber-400'}>
+                  {showParked ? 'Yes' : parkedInfo?.is_parked === false ? 'No' : 'Unavailable'}
                 </span>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">On Sale</span>
-                <span className={showForSale ? 'font-medium text-indigo-400' : 'text-slate-200'}>
-                  {showForSale ? 'Yes' : 'No'}
-                </span>
-              </div>
+              {showForSale && (
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">On Sale</span>
+                  <span className="font-medium text-indigo-400">Yes</span>
+                </div>
+              )}
               <div className="flex items-center justify-between">
                 <span className="text-slate-400">Source</span>
                 <span className="text-slate-200">
-                  {parkedInfo?.source === 'apivoid' ? 'APIVoid Parked Domain v2' : 'Built-in engine'}
+                  {parkedInfo?.source === 'apivoid' && parkedInfo?.cached
+                    ? 'Cached APIVoid v2'
+                    : parkedInfo?.source === 'apivoid'
+                    ? 'APIVoid Parked Domain v2'
+                    : 'Built-in Fallback'}
                 </span>
               </div>
               <div className="flex items-center justify-between">
@@ -679,7 +668,11 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
             </div>
 
             {parkedInfo?.error && (
-              <p className="mt-3 text-xs text-warning-400">{parkedInfo.error} — built-in engine used</p>
+              <p className="mt-3 text-xs text-warning-400">
+                {parkedInfo.cached
+                  ? `Cached APIVoid result preserved (latest check error: ${parkedInfo.error})`
+                  : `${parkedInfo.error} — built-in fallback used`}
+              </p>
             )}
 
             <div className="mt-5 flex items-center justify-between gap-3">

@@ -1,10 +1,17 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import {
+  captureIncidentScreenshot,
+  safePublicHttpFetch,
+} from "../_shared/screenshot.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
 };
+
+type MonitorState = "UP" | "DOWN" | "UNKNOWN" | "PAUSED" | "RECOVERED";
+type HealthStatus = "HEALTHY" | "RESTRICTED" | "DEGRADED" | "ERROR" | "UNKNOWN";
 
 interface DomainRow {
   id: string;
@@ -14,6 +21,8 @@ interface DomainRow {
   enabled: boolean;
   user_id: string | null;
   last_status: string | null;
+  last_status_code?: number | null;
+  first_monitored_at?: string | null;
   consecutive_failures?: number | null;
   failure_threshold?: number | null;
   last_success_at?: string | null;
@@ -25,9 +34,11 @@ interface IncidentRow {
   incident_ref: string;
   detected_at: string;
   last_success_at: string | null;
+  http_status?: number | null;
   downtime_email_sent: boolean;
   recovery_email_sent?: boolean;
   screenshot_path: string | null;
+  screenshot_status?: string;
 }
 
 interface ResendError {
@@ -37,7 +48,10 @@ interface ResendError {
 interface ProbeOutcome {
   domain_id: string;
   status: "up" | "down";
+  transport_status: string;
+  health_status: HealthStatus;
   status_code: number | null;
+  initial_status_code: number | null;
   response_time_ms: number | null;
   dns_status: string;
   tls_status: string;
@@ -46,124 +60,57 @@ interface ProbeOutcome {
   error: string | null;
 }
 
-const BROWSER_HEADERS: Record<string, string> = {
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Accept":
-    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-  "Accept-Language": "en-US,en;q=0.9",
-  "Cache-Control": "no-cache",
-  "Pragma": "no-cache",
-  "Upgrade-Insecure-Requests": "1",
-};
-
-function isBlockedIpAddress(ipRaw: string): boolean {
-  const ip = ipRaw.trim().toLowerCase();
-  if (!ip) return true;
-  const ipv4 = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (ipv4) {
-    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      a >= 224
-    );
-  }
-  // IPv6 loopback, link-local, unique-local, multicast, or IPv4-mapped private
-  const clean6 = ip.replace(/^\[|\]$/g, "");
-  if (clean6 === "::" || clean6 === "::1" || clean6.startsWith("fe80:") || clean6.startsWith("fc") || clean6.startsWith("fd") || clean6.startsWith("ff")) {
-    return true;
-  }
-  const mappedV4 = clean6.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-  if (mappedV4) return isBlockedIpAddress(mappedV4[1]);
-  return false;
-}
-
-function isBlockedTargetHost(hostname: string): boolean {
-  const h = hostname.trim().toLowerCase();
-  if (!h || !h.includes(".")) return true;
-  if (
-    h === "localhost" ||
-    h === "localhost.localdomain" ||
-    h === "metadata.google.internal" ||
-    h.endsWith(".local") ||
-    h.endsWith(".internal") ||
-    h.endsWith(".localhost")
-  ) {
-    return true;
-  }
-  return isBlockedIpAddress(h);
-}
-
-async function resolvePublicHostCheck(hostname: string): Promise<{ ok: true; dnsSummary: string } | { ok: false; error: string }> {
-  try {
-    const [aResp, aaaaResp] = await Promise.all([
-      fetch(`https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=A`, { signal: AbortSignal.timeout(4000) }),
-      fetch(`https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=AAAA`, { signal: AbortSignal.timeout(4000) }),
-    ]);
-    const ips: string[] = [];
-    let nxdomain = false;
-    if (aResp.ok) {
-      const aJson = await aResp.json() as { Status?: number; Answer?: Array<{ type?: number; data?: string }> };
-      if (aJson.Status === 3) nxdomain = true;
-      for (const ans of aJson.Answer ?? []) {
-        if (ans.type === 1 && typeof ans.data === "string") ips.push(ans.data);
-      }
-    }
-    if (aaaaResp.ok) {
-      const aaaaJson = await aaaaResp.json() as { Answer?: Array<{ type?: number; data?: string }> };
-      for (const ans of aaaaJson.Answer ?? []) {
-        if (ans.type === 28 && typeof ans.data === "string") ips.push(ans.data);
-      }
-    }
-    for (const ip of ips) {
-      if (isBlockedIpAddress(ip)) {
-        return { ok: false, error: `DNS resolved ${hostname} to a blocked internal/private IP (${ip})` };
-      }
-    }
-    if (nxdomain) return { ok: true, dnsSummary: "NXDOMAIN (domain does not resolve)" };
-    if (ips.length === 0) return { ok: true, dnsSummary: "No A/AAAA records found" };
-    return { ok: true, dnsSummary: `Resolved (${ips[0]})` };
-  } catch (err) {
-    return { ok: true, dnsSummary: `DNS check error: ${err instanceof Error ? err.message : String(err)}` };
-  }
-}
-
-function validatePublicHttpUrl(rawUrl: string): { ok: true; hostname: string; url: string } | { ok: false; error: string } {
-  try {
-    const parsed = new URL(rawUrl);
-    if (!["http:", "https:"].includes(parsed.protocol)) {
-      return { ok: false, error: "Only HTTP/HTTPS destinations are permitted" };
-    }
-    if (parsed.username || parsed.password) {
-      return { ok: false, error: "Embedded URL credentials are not allowed" };
-    }
-    if (isBlockedTargetHost(parsed.hostname)) {
-      return { ok: false, error: "Private, loopback, or metadata targets are blocked" };
-    }
-    return { ok: true, hostname: parsed.hostname.toLowerCase(), url: parsed.toString() };
-  } catch {
-    return { ok: false, error: "Invalid domain URL" };
-  }
-}
-
-function classifyNetworkFailure(message: string): { kind: string; tlsStatus: string; readable: string } {
+function classifyNetworkFailure(message: string): { kind: string; transport: string; tlsStatus: string; readable: string } {
   const lower = message.toLowerCase();
   if (lower.includes("timed out") || lower.includes("abort") || lower.includes("timeout")) {
-    return { kind: "timeout", tlsStatus: "Unverified (connection timed out)", readable: "Request timed out" };
+    return { kind: "timeout", transport: "TIMEOUT", tlsStatus: "Unverified (connection timed out)", readable: "Request timed out" };
   }
   if (/tls|ssl|cert|handshake|x509|self[- ]signed|certificate/.test(lower)) {
-    return { kind: "tls", tlsStatus: `TLS/SSL error: ${message.slice(0, 120)}`, readable: `SSL/TLS error: ${message.slice(0, 160)}` };
+    return { kind: "tls", transport: "TLS_ERROR", tlsStatus: `TLS/SSL error: ${message.slice(0, 120)}`, readable: `SSL/TLS error: ${message.slice(0, 160)}` };
   }
   if (/dns|resolve|name or service|getaddrinfo|nxdomain/.test(lower)) {
-    return { kind: "dns", tlsStatus: "Unavailable (DNS failure)", readable: `DNS resolution error: ${message.slice(0, 160)}` };
+    const isNx = lower.includes("nxdomain");
+    return { kind: "dns", transport: isNx ? "DNS_FAILURE" : "DNS_ERROR", tlsStatus: "Unavailable (DNS failure)", readable: `DNS resolution error: ${message.slice(0, 160)}` };
   }
-  return { kind: "network", tlsStatus: "Unverified (connection failed)", readable: message.slice(0, 180) };
+  return { kind: "network", transport: "CONNECTION_FAILURE", tlsStatus: "Unverified (connection failed)", readable: message.slice(0, 180) };
+}
+
+function classifyHttpResponse(code: number): {
+  status: "up" | "down";
+  transport: string;
+  health: HealthStatus;
+  errorKind: string;
+  error: string | null;
+} {
+  if (code >= 200 && code <= 299) {
+    return { status: "up", transport: "REACHABLE", health: "HEALTHY", errorKind: "ok", error: null };
+  }
+  if (code >= 300 && code <= 399) {
+    return { status: "up", transport: "REACHABLE_REDIRECTED", health: "DEGRADED", errorKind: "redirect", error: `HTTP ${code} (Redirected)` };
+  }
+  if (code === 400) {
+    return { status: "up", transport: "REACHABLE_BAD_REQUEST", health: "ERROR", errorKind: "http_4xx", error: "HTTP 400 (Bad Request)" };
+  }
+  if (code === 401) {
+    return { status: "up", transport: "REACHABLE_AUTH_REQUIRED", health: "RESTRICTED", errorKind: "restricted", error: "HTTP 401 (Authentication Required)" };
+  }
+  if (code === 403) {
+    return { status: "up", transport: "REACHABLE_RESTRICTED", health: "RESTRICTED", errorKind: "restricted", error: "HTTP 403 (Access Restricted)" };
+  }
+  if (code === 404) {
+    return { status: "up", transport: "REACHABLE_NOT_FOUND", health: "ERROR", errorKind: "http_4xx", error: "HTTP 404 (Page Not Found)" };
+  }
+  if (code === 405) {
+    return { status: "up", transport: "REACHABLE_METHOD_NOT_ALLOWED", health: "RESTRICTED", errorKind: "restricted", error: "HTTP 405 (Method Not Allowed)" };
+  }
+  if (code === 429) {
+    return { status: "up", transport: "REACHABLE_RATE_LIMITED", health: "RESTRICTED", errorKind: "rate_limited", error: "HTTP 429 (Rate Limited)" };
+  }
+  if (code >= 400 && code <= 499) {
+    return { status: "up", transport: "REACHABLE_CLIENT_ERROR", health: "ERROR", errorKind: "http_4xx", error: `HTTP ${code} (Client Error)` };
+  }
+  // HTTP 500-599: Server error / degraded — requires sustained consecutive failures before declaring DOWN
+  return { status: "down", transport: "SERVER_ERROR", health: "ERROR", errorKind: "http_5xx", error: `HTTP ${code} (Server Error)` };
 }
 
 function formatDurationHuman(seconds: number): string {
@@ -177,13 +124,11 @@ function formatDurationHuman(seconds: number): string {
   return `${h}h ${remM}m`;
 }
 
-function base64ToUint8Array(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
+function dbStatusToPolicyState(domain: DomainRow): MonitorState {
+  if (!domain.enabled) return "PAUSED";
+  if (domain.last_status === "up") return "UP";
+  if (domain.last_status === "down") return "DOWN";
+  return "UNKNOWN";
 }
 
 async function resolveOwnerRecipient(
@@ -245,14 +190,13 @@ async function dispatchEmailAndLog(
   const resendKey = Deno.env.get("RESEND_API_KEY")?.trim();
   const nowIso = new Date().toISOString();
 
-  // Idempotency guard: if an alert with this key already exists and was accepted/delivered, never re-send
   const { data: existingAlert } = await admin
     .from("email_alerts")
-    .select("id, delivery_status, provider_message_id, error")
+    .select("id, delivery_status, provider_message_id")
     .eq("idempotency_key", idempotencyKey)
     .maybeSingle();
 
-  const prev = existingAlert as { id?: string; delivery_status?: string; provider_message_id?: string | null; error?: string | null } | null;
+  const prev = existingAlert as { id?: string; delivery_status?: string; provider_message_id?: string | null } | null;
   if (prev?.id && (prev.delivery_status === "accepted" || prev.delivery_status === "delivered")) {
     return {
       delivered: true,
@@ -293,7 +237,7 @@ async function dispatchEmailAndLog(
   };
 
   if (!params.alertsEnabled) {
-    const msg = "Email notifications are disabled by account settings.";
+    const msg = "Email notifications are disabled in account settings.";
     await recordAlert(false, "disabled", msg, null);
     return { delivered: false, status: "disabled", messageId: null, error: msg };
   }
@@ -350,147 +294,6 @@ async function dispatchEmailAndLog(
   return { delivered: false, status: "failed", messageId: null, error: lastError };
 }
 
-async function captureOfflineScreenshot(
-  admin: ReturnType<typeof createClient>,
-  domain: DomainRow,
-  incident: IncidentRow,
-): Promise<{
-  status: "captured" | "error_page_captured" | "failed" | "unavailable";
-  path: string | null;
-  capturedAt: string | null;
-  error: string | null;
-  signedUrl: string | null;
-  base64Png: string | null;
-}> {
-  const serviceUrl = Deno.env.get("SCREENSHOT_SERVICE_URL")?.trim();
-  const serviceSecret = Deno.env.get("SCREENSHOT_API_KEY")?.trim();
-
-  if (!serviceUrl || !serviceSecret) {
-    return {
-      status: "unavailable",
-      path: null,
-      capturedAt: null,
-      error: "Screenshot microservice not configured (SCREENSHOT_SERVICE_URL / SCREENSHOT_API_KEY).",
-      signedUrl: null,
-      base64Png: null,
-    };
-  }
-
-  const target = validatePublicHttpUrl(domain.url);
-  if (!target.ok) {
-    return {
-      status: "failed",
-      path: null,
-      capturedAt: null,
-      error: `SSRF guard blocked screenshot URL: ${target.error}`,
-      signedUrl: null,
-      base64Png: null,
-    };
-  }
-
-  const dnsSsrfCheck = await resolvePublicHostCheck(target.hostname);
-  if (!dnsSsrfCheck.ok) {
-    return {
-      status: "failed",
-      path: null,
-      capturedAt: null,
-      error: `SSRF guard blocked resolved destination: ${dnsSsrfCheck.error}`,
-      signedUrl: null,
-      base64Png: null,
-    };
-  }
-
-  try {
-    const resp = await fetch(serviceUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Screenshot-Secret": serviceSecret,
-      },
-      body: JSON.stringify({
-        url: target.url,
-        domain_name: domain.name,
-        incident_ref: incident.incident_ref,
-        capture_error_page: true,
-      }),
-      signal: AbortSignal.timeout(18000),
-    });
-
-    if (!resp.ok) {
-      const txt = await resp.text();
-      return {
-        status: "failed",
-        path: null,
-        capturedAt: null,
-        error: `Screenshot service HTTP ${resp.status}: ${txt.slice(0, 180)}`,
-        signedUrl: null,
-        base64Png: null,
-      };
-    }
-
-    const body = await resp.json() as {
-      captured?: boolean;
-      status?: string;
-      image_base64?: string | null;
-      captured_at?: string;
-      error?: string | null;
-    };
-
-    if (!body.captured || !body.image_base64) {
-      return {
-        status: "failed",
-        path: null,
-        capturedAt: null,
-        error: body.error ?? "Screenshot capture did not return an image",
-        signedUrl: null,
-        base64Png: null,
-      };
-    }
-
-    const ownerFolder = domain.user_id ?? "unassigned";
-    const storagePath = `${ownerFolder}/${incident.incident_ref}/${Date.now()}.png`;
-    const pngBytes = base64ToUint8Array(body.image_base64);
-
-    const { error: uploadErr } = await admin.storage
-      .from("incident-screenshots")
-      .upload(storagePath, pngBytes, { contentType: "image/png", upsert: false });
-
-    if (uploadErr) {
-      return {
-        status: "failed",
-        path: null,
-        capturedAt: null,
-        error: `Screenshot storage upload failed: ${uploadErr.message}`,
-        signedUrl: null,
-        base64Png: null,
-      };
-    }
-
-    const { data: signed } = await admin.storage
-      .from("incident-screenshots")
-      .createSignedUrl(storagePath, 60 * 60 * 24 * 7);
-
-    const captureStatus = body.status === "error_page_captured" ? "error_page_captured" : "captured";
-    return {
-      status: captureStatus,
-      path: storagePath,
-      capturedAt: body.captured_at ?? new Date().toISOString(),
-      error: body.error ?? null,
-      signedUrl: signed?.signedUrl ?? null,
-      base64Png: body.image_base64,
-    };
-  } catch (err) {
-    return {
-      status: "failed",
-      path: null,
-      capturedAt: null,
-      error: err instanceof Error ? err.message : String(err),
-      signedUrl: null,
-      base64Png: null,
-    };
-  }
-}
-
 async function logIncidentEvent(
   db: ReturnType<typeof createClient>,
   params: {
@@ -517,11 +320,44 @@ async function logIncidentEvent(
   });
 }
 
+async function recordStatusTransition(
+  db: ReturnType<typeof createClient>,
+  params: {
+    userId: string | null;
+    domainId: string;
+    domainName: string;
+    incidentId?: string | null;
+    incidentRef?: string | null;
+    previousStatus: MonitorState;
+    newStatus: MonitorState;
+    previousHttpStatus: number | null;
+    newHttpStatus: number | null;
+    failureReason?: string | null;
+  },
+): Promise<void> {
+  if (!params.userId) return;
+  await db.from("domain_status_transitions").insert({
+    user_id: params.userId,
+    domain_id: params.domainId,
+    domain_name: params.domainName,
+    incident_id: params.incidentId ?? null,
+    incident_ref: params.incidentRef ?? null,
+    previous_status: params.previousStatus,
+    new_status: params.newStatus,
+    previous_http_status: params.previousHttpStatus,
+    new_http_status: params.newHttpStatus,
+    failure_reason: params.failureReason ?? null,
+  });
+}
+
 async function probeDomainAvailability(domain: DomainRow): Promise<ProbeOutcome> {
   const outcome: ProbeOutcome = {
     domain_id: domain.id,
     status: "down",
+    transport_status: "CONNECTION_FAILURE",
+    health_status: "ERROR",
     status_code: null,
+    initial_status_code: null,
     response_time_ms: null,
     dns_status: "Pending",
     tls_status: "Unverified",
@@ -530,89 +366,67 @@ async function probeDomainAvailability(domain: DomainRow): Promise<ProbeOutcome>
     error: null,
   };
 
-  const urlCheck = validatePublicHttpUrl(domain.url);
-  if (!urlCheck.ok) {
-    outcome.dns_status = "Blocked";
-    outcome.error_kind = "ssrf_blocked";
-    outcome.error = urlCheck.error;
-    return outcome;
-  }
-
-  const dnsCheck = await resolvePublicHostCheck(urlCheck.hostname);
-  if (!dnsCheck.ok) {
-    outcome.dns_status = "Blocked";
-    outcome.error_kind = "ssrf_blocked";
-    outcome.error = dnsCheck.error;
-    return outcome;
-  }
-
-  const dnsPromise = Promise.resolve(dnsCheck.dnsSummary);
   const maxAttempts = 2;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     outcome.attempt_count = attempt;
     const started = Date.now();
     try {
-      let resp: Response | null = null;
-      let errMsg: string | null = null;
-      try {
-        resp = await fetch(urlCheck.url, {
-          method: "GET",
-          signal: AbortSignal.timeout(12000),
-          redirect: "follow",
-          headers: BROWSER_HEADERS,
-        });
-      } catch (err) {
-        errMsg = err instanceof Error ? err.message : String(err);
-        if (attempt === 1) {
-          try {
-            resp = await fetch(urlCheck.url, {
-              method: "HEAD",
-              signal: AbortSignal.timeout(10000),
-              redirect: "follow",
-              headers: BROWSER_HEADERS,
-            });
-            errMsg = null;
-          } catch (headErr) {
-            errMsg = headErr instanceof Error ? headErr.message : String(headErr);
+      let fetchRes = await safePublicHttpFetch(domain.url, "GET", 12000, 5);
+      if (fetchRes.ssrfError) {
+        outcome.response_time_ms = Date.now() - started;
+        outcome.dns_status = fetchRes.dnsSummary;
+        outcome.transport_status = fetchRes.dnsSummary.includes("NXDOMAIN") ? "DNS_FAILURE" : "CONNECTION_FAILURE";
+        outcome.health_status = "ERROR";
+        outcome.error_kind = "ssrf_blocked";
+        outcome.error = fetchRes.ssrfError;
+        return outcome;
+      }
+
+      if ((!fetchRes.response || fetchRes.response.status === 405) && attempt === 1) {
+        try {
+          const headRes = await safePublicHttpFetch(domain.url, "HEAD", 10000, 5);
+          if (headRes.ssrfError) {
+            outcome.response_time_ms = Date.now() - started;
+            outcome.dns_status = headRes.dnsSummary;
+            outcome.error_kind = "ssrf_blocked";
+            outcome.error = headRes.ssrfError;
+            return outcome;
           }
+          if (headRes.response) fetchRes = headRes;
+        } catch {
+          // Handled cleanly below
         }
       }
 
       outcome.response_time_ms = Date.now() - started;
+      outcome.dns_status = fetchRes.dnsSummary;
 
-      if (resp) {
+      if (fetchRes.response) {
+        const resp = fetchRes.response;
         outcome.status_code = resp.status;
-        outcome.tls_status = urlCheck.url.startsWith("https://") ? "Valid HTTPS handshake" : "HTTP (no TLS)";
-        if (resp.status >= 200 && resp.status < 400) {
-          outcome.status = "up";
-          outcome.error_kind = "ok";
-          outcome.error = null;
-          outcome.dns_status = await dnsPromise;
-          return outcome;
-        }
-        if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
-          outcome.status = "up";
-          outcome.error_kind = resp.status === 429 ? "rate_limited" : "restricted";
-          outcome.error = `HTTP ${resp.status} (${resp.status === 429 ? "rate limited" : "access restricted"})`;
-          outcome.dns_status = await dnsPromise;
-          return outcome;
-        }
+        outcome.initial_status_code = fetchRes.initialStatusCode;
+        outcome.tls_status = fetchRes.finalUrl.startsWith("https://") ? "Valid HTTPS handshake" : "HTTP (no TLS)";
 
-        outcome.status = "down";
-        outcome.error_kind = "http";
-        outcome.error = `HTTP ${resp.status}`;
-        // Retry once on 5xx before ending probe
+        const classified = classifyHttpResponse(resp.status);
+        outcome.status = classified.status;
+        outcome.transport_status = classified.transport;
+        outcome.health_status = classified.health;
+        outcome.error_kind = classified.errorKind;
+        outcome.error = classified.error;
+
         if (resp.status >= 500 && attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, 600));
           continue;
         }
-        outcome.dns_status = await dnsPromise;
         return outcome;
       }
 
-      const classified = classifyNetworkFailure(errMsg ?? "Request failed");
+      const dnsFailed = fetchRes.dnsSummary.includes("NXDOMAIN") || fetchRes.dnsSummary.includes("No A/AAAA");
+      const classified = classifyNetworkFailure(dnsFailed ? `DNS NXDOMAIN (${fetchRes.dnsSummary})` : "Request failed");
       outcome.status = "down";
+      outcome.transport_status = classified.transport;
+      outcome.health_status = "ERROR";
       outcome.error_kind = classified.kind;
       outcome.tls_status = classified.tlsStatus;
       outcome.error = classified.readable;
@@ -624,6 +438,8 @@ async function probeDomainAvailability(domain: DomainRow): Promise<ProbeOutcome>
       outcome.response_time_ms = Date.now() - started;
       const classified = classifyNetworkFailure(err instanceof Error ? err.message : String(err));
       outcome.status = "down";
+      outcome.transport_status = classified.transport;
+      outcome.health_status = "ERROR";
       outcome.error_kind = classified.kind;
       outcome.tls_status = classified.tlsStatus;
       outcome.error = classified.readable;
@@ -634,7 +450,6 @@ async function probeDomainAvailability(domain: DomainRow): Promise<ProbeOutcome>
     }
   }
 
-  outcome.dns_status = await dnsPromise;
   return outcome;
 }
 
@@ -647,7 +462,7 @@ async function verifyCallerUser(
   try {
     const { data, error } = await adminClient.auth.getUser(token);
     if (!error && data?.user?.id) return data.user.id;
-  } catch { /* fall through to direct Auth lookup */ }
+  } catch { /* fall through */ }
 
   if (!anonKey) return null;
   try {
@@ -680,8 +495,6 @@ Deno.serve(async (req: Request) => {
       if (raw) reqBody = JSON.parse(raw) as { domain_id?: string; trigger?: string };
     } catch { /* empty body is allowed */ }
 
-    // Scope manual UI runs to the authenticated caller's own domains;
-    // scheduled pg_cron runs (anon/service token) check all enabled domains.
     const authHeader = req.headers.get("Authorization") ?? "";
     const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     let scopedUserId: string | null = null;
@@ -692,7 +505,7 @@ Deno.serve(async (req: Request) => {
     if (!scopedUserId && token !== serviceRoleKey && reqBody.trigger !== "cron") {
       return new Response(
         JSON.stringify({ error: "Authentication required" }),
-        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
 
@@ -706,7 +519,7 @@ Deno.serve(async (req: Request) => {
     const buildQuery = (client: ReturnType<typeof createClient>) => {
       let q = client
         .from("domains")
-        .select("id, name, url, alert_email, enabled, user_id, last_status, consecutive_failures, failure_threshold, last_success_at, downtime_started_at")
+        .select("id, name, url, alert_email, enabled, user_id, last_status, last_status_code, first_monitored_at, consecutive_failures, failure_threshold, last_success_at, downtime_started_at")
         .eq("enabled", true);
       if (scopedUserId) q = q.eq("user_id", scopedUserId);
       if (typeof reqBody.domain_id === "string" && reqBody.domain_id.trim()) {
@@ -718,7 +531,6 @@ Deno.serve(async (req: Request) => {
     let db = adminClient;
     let { data: domains, error: fetchError } = await buildQuery(db);
     if (fetchError && userClient) {
-      console.warn("Admin domain fetch failed, using caller client:", fetchError);
       db = userClient;
       ({ data: domains, error: fetchError } = await buildQuery(db));
     }
@@ -731,59 +543,76 @@ Deno.serve(async (req: Request) => {
       const result = await probeDomainAvailability(domain);
       results.push(result);
       const nowIso = new Date().toISOString();
-
-      await supabase.from("checks").insert({
-        domain_id: result.domain_id,
-        status: result.status,
-        status_code: result.status_code,
-        response_time_ms: result.response_time_ms,
-        dns_status: result.dns_status,
-        tls_status: result.tls_status,
-        error_kind: result.error_kind,
-        attempt_count: result.attempt_count,
-        error: result.error,
-      });
-
-      const isFirstCheck = !domain.last_status || domain.last_status === "unknown";
+      const prevState = dbStatusToPolicyState(domain);
       const threshold = Math.max(1, domain.failure_threshold ?? 2);
 
       if (result.status === "up") {
-        // Resolve any open incident before clearing domain downtime timestamps
-      // Check IncidentRow union in case recovery_email_sent isn't selected
-      const { data: openIncData } = await adminClient
-        .from("monitoring_incidents")
-        .select("id, incident_ref, detected_at, last_success_at, downtime_email_sent, recovery_email_sent, screenshot_path")
-        .eq("domain_id", domain.id)
-        .eq("status", "OPEN")
-        .order("detected_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
+        const { data: openIncData } = await adminClient
+          .from("monitoring_incidents")
+          .select("id, incident_ref, detected_at, last_success_at, http_status, downtime_email_sent, recovery_email_sent, screenshot_path, screenshot_status")
+          .eq("domain_id", domain.id)
+          .eq("status", "OPEN")
+          .order("detected_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
 
         const openInc = openIncData as IncidentRow | null;
+        const isRecovery = Boolean(openInc) || prevState === "DOWN";
+        const newState: MonitorState = isRecovery ? "RECOVERED" : "UP";
+
+        await supabase.from("checks").insert({
+          domain_id: result.domain_id,
+          status: "up",
+          transport_status: result.transport_status,
+          health_status: result.health_status,
+          status_code: result.status_code,
+          initial_status_code: result.initial_status_code,
+          previous_status: prevState,
+          new_status: newState,
+          response_time_ms: result.response_time_ms,
+          dns_status: result.dns_status,
+          tls_status: result.tls_status,
+          error_kind: result.error_kind,
+          attempt_count: result.attempt_count,
+          error: result.error,
+        });
+
         await supabase
           .from("domains")
           .update({
             last_status: "up",
+            transport_status: result.transport_status,
+            health_status: result.health_status,
             last_status_code: result.status_code,
             last_response_time_ms: result.response_time_ms,
             last_checked_at: nowIso,
+            first_monitored_at: domain.first_monitored_at ?? nowIso,
             last_success_at: nowIso,
             consecutive_failures: 0,
             downtime_started_at: null,
-            last_error: null,
+            last_error: result.error,
           })
           .eq("id", domain.id);
 
-        if (isFirstCheck) {
+        if (prevState === "UNKNOWN") {
+          await recordStatusTransition(adminClient, {
+            userId: domain.user_id,
+            domainId: domain.id,
+            domainName: domain.name,
+            previousStatus: "UNKNOWN",
+            newStatus: "UP",
+            previousHttpStatus: domain.last_status_code ?? null,
+            newHttpStatus: result.status_code,
+          });
           await logIncidentEvent(adminClient, {
             userId: domain.user_id,
             domainId: domain.id,
             domainName: domain.name,
             eventType: "initial_check",
-            title: `Initial health check completed — ONLINE (HTTP ${result.status_code ?? "OK"})`,
+            title: `Initial HTTP ${result.status_code} check completed — UP`,
             details: { status_code: result.status_code, response_time_ms: result.response_time_ms, dns: result.dns_status },
           });
-        } else if (openInc || domain.last_status === "down") {
+        } else if (isRecovery) {
           const startedAtMs = new Date(openInc?.detected_at ?? domain.downtime_started_at ?? nowIso).getTime();
           const durationSec = Math.max(1, Math.round((Date.now() - startedAtMs) / 1000));
           const durationLabel = formatDurationHuman(durationSec);
@@ -794,6 +623,7 @@ Deno.serve(async (req: Request) => {
               .from("monitoring_incidents")
               .update({
                 status: "RESOLVED",
+                new_status: "RECOVERED",
                 recovered_at: nowIso,
                 duration_seconds: durationSec,
                 recovery_http_status: result.status_code,
@@ -803,6 +633,18 @@ Deno.serve(async (req: Request) => {
               .eq("id", openInc.id);
           }
 
+          await recordStatusTransition(adminClient, {
+            userId: domain.user_id,
+            domainId: domain.id,
+            domainName: domain.name,
+            incidentId: openInc?.id ?? null,
+            incidentRef: incRef,
+            previousStatus: "DOWN",
+            newStatus: "RECOVERED",
+            previousHttpStatus: openInc?.http_status ?? domain.last_status_code ?? null,
+            newHttpStatus: result.status_code,
+          });
+
           await logIncidentEvent(adminClient, {
             userId: domain.user_id,
             domainId: domain.id,
@@ -810,31 +652,32 @@ Deno.serve(async (req: Request) => {
             incidentId: openInc?.id ?? null,
             incidentRef: incRef,
             eventType: "recovered",
-            title: `Website recovered — ONLINE (HTTP ${result.status_code ?? "OK"} after ${durationLabel})`,
+            title: `Website recovered — HTTP ${result.status_code} UP after ${durationLabel}`,
             details: { duration_seconds: durationSec, http_status: result.status_code, response_time_ms: result.response_time_ms },
           });
 
-          const { recipient, fullName, alertsEnabled } = await resolveOwnerRecipient(adminClient, domain);
-          const appUrl = (Deno.env.get("APP_PUBLIC_URL") ?? "https://domainpulses.netlify.app").replace(/\/+$/, "");
-          const incidentUrl = `${appUrl}/#/alerts?incident=${encodeURIComponent(incRef)}`;
-          const subject = `[DomainPulses Recovery] Website Online – ${domain.name}`;
-          const html = `<div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px">
-            <h2 style="color:#059669;margin-top:0">DomainPulses – Website Recovery Notice</h2>
-            <p style="color:#334155;font-size:14px">Hello ${fullName},</p>
-            <p style="color:#334155;font-size:14px">Your monitored website is back <strong>ONLINE</strong>.</p>
-            <table style="width:100%;font-size:13px;color:#334155;border-collapse:collapse;margin:16px 0">
-              <tr><td style="padding:4px 0;font-weight:600">Domain:</td><td>${domain.name}</td></tr>
-              <tr><td style="padding:4px 0;font-weight:600">Incident Reference:</td><td>${incRef}</td></tr>
-              <tr><td style="padding:4px 0;font-weight:600">Recovery Timestamp:</td><td>${nowIso}</td></tr>
-              <tr><td style="padding:4px 0;font-weight:600">Total Downtime Duration:</td><td>${durationLabel}</td></tr>
-              <tr><td style="padding:4px 0;font-weight:600">Recovery HTTP Status:</td><td>${result.status_code ?? "OK"}</td></tr>
-              <tr><td style="padding:4px 0;font-weight:600">Response Time:</td><td>${result.response_time_ms ?? 0}ms</td></tr>
-            </table>
-            <p style="margin:14px 0"><a href="${incidentUrl}" style="display:inline-block;background:#059669;color:#ffffff;padding:8px 14px;border-radius:8px;text-decoration:none;font-size:13px">View Incident ${incRef}</a></p>
-            <p style="color:#64748b;font-size:12px">Original incident ${incRef} has been marked RESOLVED in your Email Alerts dashboard.</p>
-          </div>`;
-
           if (openInc && !openInc.recovery_email_sent) {
+            const { recipient, fullName, alertsEnabled } = await resolveOwnerRecipient(adminClient, domain);
+            const appUrl = (Deno.env.get("APP_PUBLIC_URL") ?? "https://domainpulses.netlify.app").replace(/\/+$/, "");
+            const incidentUrl = `${appUrl}/#/alerts?incident=${encodeURIComponent(incRef)}`;
+            const subject = `[DomainPulses Recovery] Website Online – ${domain.name}`;
+            const html = `<div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px">
+              <h2 style="color:#059669;margin-top:0">DomainPulses – Website Recovery Notice</h2>
+              <p style="color:#334155;font-size:14px">Hello ${fullName},</p>
+              <p style="color:#334155;font-size:14px">Your monitored website has recovered to <strong>HTTP ${result.status_code ?? 200} (UP)</strong>.</p>
+              <table style="width:100%;font-size:13px;color:#334155;border-collapse:collapse;margin:16px 0">
+                <tr><td style="padding:4px 0;font-weight:600">Domain:</td><td>${domain.name}</td></tr>
+                <tr><td style="padding:4px 0;font-weight:600">Transition:</td><td>DOWN → RECOVERED (UP)</td></tr>
+                <tr><td style="padding:4px 0;font-weight:600">Incident ID:</td><td>${incRef}</td></tr>
+                <tr><td style="padding:4px 0;font-weight:600">Recovery Timestamp:</td><td>${nowIso}</td></tr>
+                <tr><td style="padding:4px 0;font-weight:600">Downtime Duration:</td><td>${durationLabel}</td></tr>
+                <tr><td style="padding:4px 0;font-weight:600">Recovery HTTP Status:</td><td>HTTP ${result.status_code ?? 200}</td></tr>
+                <tr><td style="padding:4px 0;font-weight:600">Response Time:</td><td>${result.response_time_ms ?? 0}ms</td></tr>
+              </table>
+              <p style="margin:14px 0"><a href="${incidentUrl}" style="display:inline-block;background:#059669;color:#ffffff;padding:8px 14px;border-radius:8px;text-decoration:none;font-size:13px">View Incident ${incRef}</a></p>
+              <p style="color:#64748b;font-size:12px">Incident ${incRef} has been marked RESOLVED in your Email Alert Center.</p>
+            </div>`;
+
             await logIncidentEvent(adminClient, {
               userId: domain.user_id,
               domainId: domain.id,
@@ -844,13 +687,14 @@ Deno.serve(async (req: Request) => {
               eventType: "email_queued",
               title: alertsEnabled ? `Recovery email queued for ${recipient ?? "configured recipient"}` : "Recovery email skipped — notifications disabled",
             });
+
             const mailRes = await dispatchEmailAndLog(adminClient, {
               domain,
               incidentId: openInc.id,
               incidentRef: incRef,
               alertType: "website_recovered",
-              previousStatus: "down",
-              newStatus: "up",
+              previousStatus: "DOWN",
+              newStatus: "RECOVERED",
               recipient,
               alertsEnabled,
               subject,
@@ -874,17 +718,38 @@ Deno.serve(async (req: Request) => {
           }
         }
       } else {
-        // Probe failed (result.status === "down")
+        // Probe returned non-200 or network/DNS/TLS failure
         const nextFailures = (domain.consecutive_failures ?? 0) + 1;
         const confirmedOffline = nextFailures >= threshold || domain.last_status === "down";
+        const newState: MonitorState = confirmedOffline ? "DOWN" : prevState;
+
+        await supabase.from("checks").insert({
+          domain_id: result.domain_id,
+          status: "down",
+          transport_status: result.transport_status,
+          health_status: result.health_status,
+          status_code: result.status_code,
+          initial_status_code: result.initial_status_code,
+          previous_status: prevState,
+          new_status: newState,
+          response_time_ms: result.response_time_ms,
+          dns_status: result.dns_status,
+          tls_status: result.tls_status,
+          error_kind: result.error_kind,
+          attempt_count: result.attempt_count,
+          error: result.error,
+        });
 
         await supabase
           .from("domains")
           .update({
             last_status: confirmedOffline ? "down" : (domain.last_status ?? "unknown"),
+            transport_status: result.transport_status,
+            health_status: result.health_status,
             last_status_code: result.status_code,
             last_response_time_ms: result.response_time_ms,
             last_checked_at: nowIso,
+            first_monitored_at: domain.first_monitored_at ?? nowIso,
             last_failure_at: nowIso,
             consecutive_failures: nextFailures,
             downtime_started_at: confirmedOffline ? (domain.downtime_started_at ?? nowIso) : domain.downtime_started_at ?? null,
@@ -898,14 +763,13 @@ Deno.serve(async (req: Request) => {
             domainId: domain.id,
             domainName: domain.name,
             eventType: result.attempt_count > 1 ? "retry_failed" : "check_failed",
-            title: `Check failed (${nextFailures}/${threshold} before downtime alert): ${result.error ?? "Unavailable"}`,
+            title: `Check failed (${nextFailures}/${threshold} before DOWN transition): ${result.error ?? "Unavailable"}`,
             details: { http_status: result.status_code, attempt_count: result.attempt_count, dns: result.dns_status, tls: result.tls_status },
           });
         } else {
-          // Confirmed OFFLINE: check if OPEN incident already exists
           const { data: existingIncData } = await adminClient
             .from("monitoring_incidents")
-            .select("id, incident_ref, detected_at, last_success_at, downtime_email_sent, screenshot_path")
+            .select("id, incident_ref, detected_at, last_success_at, downtime_email_sent, screenshot_path, screenshot_status")
             .eq("domain_id", domain.id)
             .eq("status", "OPEN")
             .order("detected_at", { ascending: false })
@@ -915,15 +779,41 @@ Deno.serve(async (req: Request) => {
           const existingInc = existingIncData as IncidentRow | null;
           if (existingInc) {
             const elapsedSec = Math.max(1, Math.round((Date.now() - new Date(existingInc.detected_at).getTime()) / 1000));
-            await adminClient
-              .from("monitoring_incidents")
-              .update({
-                duration_seconds: elapsedSec,
-                http_status: result.status_code,
-                failure_reason: result.error,
-                updated_at: nowIso,
-              })
-              .eq("id", existingInc.id);
+            const patch: Record<string, unknown> = {
+              duration_seconds: elapsedSec,
+              http_status: result.status_code,
+              failure_reason: result.error,
+              updated_at: nowIso,
+            };
+
+            // Bounded screenshot retry once if previously marked retry_scheduled
+            if (existingInc.screenshot_status === "retry_scheduled" && !existingInc.screenshot_path) {
+              try {
+                const retryShot = await captureIncidentScreenshot(adminClient, {
+                  domainUrl: domain.url,
+                  domainName: domain.name,
+                  ownerId: domain.user_id,
+                  incidentRef: existingInc.incident_ref,
+                  targetHttpStatus: result.status_code,
+                });
+                patch.screenshot_provider = retryShot.provider;
+                patch.screenshot_requested_at = retryShot.requestedAt;
+                patch.screenshot_completed_at = retryShot.completedAt;
+                patch.screenshot_status = retryShot.status === "retry_scheduled" ? "failed" : retryShot.status;
+                patch.screenshot_path = retryShot.path;
+                patch.screenshot_captured_at = retryShot.path ? retryShot.completedAt : null;
+                patch.screenshot_error = retryShot.error;
+                if (retryShot.status === "captured" && retryShot.path) {
+                  patch.last_good_screenshot_path = retryShot.path;
+                  patch.last_good_screenshot_at = retryShot.completedAt;
+                }
+              } catch {
+                patch.screenshot_status = "failed";
+                patch.screenshot_error = "Screenshot retry failed safely without blocking monitor.";
+              }
+            }
+
+            await adminClient.from("monitoring_incidents").update(patch).eq("id", existingInc.id);
 
             await logIncidentEvent(adminClient, {
               userId: domain.user_id,
@@ -936,7 +826,6 @@ Deno.serve(async (req: Request) => {
               details: { consecutive_failures: nextFailures, http_status: result.status_code },
             });
           } else if (domain.user_id) {
-            // Find any prior successful screenshot as optional historical evidence
             const { data: prevShot } = await adminClient
               .from("monitoring_incidents")
               .select("last_good_screenshot_path, last_good_screenshot_at")
@@ -947,6 +836,7 @@ Deno.serve(async (req: Request) => {
               .maybeSingle();
 
             const prevGood = prevShot as { last_good_screenshot_path?: string | null; last_good_screenshot_at?: string | null } | null;
+            const prevHttp = domain.last_status_code ?? (prevState === "UP" ? 200 : null);
 
             const { data: insertedInc, error: insertIncErr } = await adminClient
               .from("monitoring_incidents")
@@ -955,6 +845,9 @@ Deno.serve(async (req: Request) => {
                 domain_id: domain.id,
                 domain_name: domain.name,
                 status: "OPEN",
+                previous_status: prevState === "PAUSED" ? "UNKNOWN" : prevState,
+                new_status: "DOWN",
+                previous_http_status: prevHttp,
                 detected_at: nowIso,
                 last_success_at: domain.last_success_at ?? null,
                 http_status: result.status_code,
@@ -970,12 +863,24 @@ Deno.serve(async (req: Request) => {
               .maybeSingle();
 
             if (insertIncErr && insertIncErr.code === "23505") {
-              // Concurrent worker already opened the single active incident for this domain
               return result;
             }
 
             const incident = insertedInc as IncidentRow | null;
             if (incident) {
+              await recordStatusTransition(adminClient, {
+                userId: domain.user_id,
+                domainId: domain.id,
+                domainName: domain.name,
+                incidentId: incident.id,
+                incidentRef: incident.incident_ref,
+                previousStatus: prevState === "PAUSED" ? "UNKNOWN" : prevState,
+                newStatus: "DOWN",
+                previousHttpStatus: prevHttp,
+                newHttpStatus: result.status_code,
+                failureReason: result.error,
+              });
+
               await logIncidentEvent(adminClient, {
                 userId: domain.user_id,
                 domainId: domain.id,
@@ -983,8 +888,10 @@ Deno.serve(async (req: Request) => {
                 incidentId: incident.id,
                 incidentRef: incident.incident_ref,
                 eventType: "downtime_confirmed",
-                title: `Downtime confirmed (${nextFailures} failed check(s)): ${result.error ?? "Unavailable"}`,
+                title: `Transition ${prevState} (HTTP ${prevHttp ?? "N/A"}) → DOWN (${result.error ?? "Unavailable"})`,
                 details: {
+                  previous_status: prevState,
+                  previous_http_status: prevHttp,
                   http_status: result.status_code,
                   response_time_ms: result.response_time_ms,
                   dns: result.dns_status,
@@ -1002,16 +909,42 @@ Deno.serve(async (req: Request) => {
                 title: `Screenshot capture initiated for ${domain.name}`,
               });
 
-              const shot = await captureOfflineScreenshot(adminClient, domain, incident);
+              let shot;
+              try {
+                shot = await captureIncidentScreenshot(adminClient, {
+                  domainUrl: domain.url,
+                  domainName: domain.name,
+                  ownerId: domain.user_id,
+                  incidentRef: incident.incident_ref,
+                  targetHttpStatus: result.status_code,
+                });
+              } catch (shotErr) {
+                const nowErrIso = new Date().toISOString();
+                shot = {
+                  status: "failed" as const,
+                  provider: "none" as const,
+                  path: null,
+                  requestedAt: nowIso,
+                  completedAt: nowErrIso,
+                  error: shotErr instanceof Error ? shotErr.message : String(shotErr),
+                  signedUrl: null,
+                  base64Png: null,
+                  transientRetryable: false,
+                };
+              }
+
               await adminClient
                 .from("monitoring_incidents")
                 .update({
+                  screenshot_provider: shot.provider,
+                  screenshot_requested_at: shot.requestedAt,
+                  screenshot_completed_at: shot.completedAt,
                   screenshot_status: shot.status,
                   screenshot_path: shot.path,
-                  screenshot_captured_at: shot.capturedAt,
+                  screenshot_captured_at: shot.path ? shot.completedAt : null,
                   screenshot_error: shot.error,
                   ...(shot.status === "captured" && shot.path
-                    ? { last_good_screenshot_path: shot.path, last_good_screenshot_at: shot.capturedAt }
+                    ? { last_good_screenshot_path: shot.path, last_good_screenshot_at: shot.completedAt }
                     : {}),
                   updated_at: new Date().toISOString(),
                 })
@@ -1025,9 +958,14 @@ Deno.serve(async (req: Request) => {
                 incidentRef: incident.incident_ref,
                 eventType: shot.path ? "screenshot_captured" : "screenshot_failed",
                 title: shot.path
-                  ? `Downtime screenshot captured (${shot.status})`
-                  : `Screenshot capture ${shot.status}: ${shot.error ?? "Unavailable"}`,
-                details: { screenshot_status: shot.status, screenshot_path: shot.path, error: shot.error },
+                  ? `Downtime screenshot captured via ${shot.provider} (${shot.status})`
+                  : `Screenshot ${shot.status} (${shot.provider}): ${shot.error ?? "Unavailable"}`,
+                details: {
+                  screenshot_provider: shot.provider,
+                  screenshot_status: shot.status,
+                  screenshot_path: shot.path,
+                  error: shot.error,
+                },
               });
 
               const { recipient, fullName, alertsEnabled } = await resolveOwnerRecipient(adminClient, domain);
@@ -1035,28 +973,27 @@ Deno.serve(async (req: Request) => {
               const incidentUrl = `${appUrl}/#/alerts?incident=${encodeURIComponent(incident.incident_ref)}`;
               const subject = `[DomainPulses Alert] Website Offline – ${domain.name}`;
               const screenshotSection = shot.signedUrl
-                ? `<p><strong>Screenshot Evidence:</strong> Captured at ${shot.capturedAt}. <a href="${shot.signedUrl}">View authenticated screenshot</a></p>`
+                ? `<p><strong>Screenshot Evidence (${shot.provider}):</strong> Captured at ${shot.completedAt}. <a href="${shot.signedUrl}">View authenticated screenshot</a></p>`
                 : `<p><strong>Screenshot Evidence:</strong> ${shot.error ?? "Website unreachable for screenshot capture."}</p>`;
 
               const html = `<div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px;border:1px solid #fecaca;border-radius:12px">
                 <h2 style="color:#dc2626;margin-top:0">DomainPulses – Website Downtime Alert</h2>
                 <p style="color:#334155;font-size:14px">Hello ${fullName},</p>
-                <p style="color:#334155;font-size:14px">Your monitored website has been detected as unavailable.</p>
+                <p style="color:#334155;font-size:14px">Your monitored website has transitioned from <strong>${prevState}</strong> to <strong>DOWN</strong>.</p>
                 <table style="width:100%;font-size:13px;color:#334155;border-collapse:collapse;margin:16px 0">
                   <tr><td style="padding:4px 0;font-weight:600">Domain:</td><td>${domain.name}</td></tr>
-                  <tr><td style="padding:4px 0;font-weight:600">Status:</td><td><strong>OFFLINE</strong></td></tr>
+                  <tr><td style="padding:4px 0;font-weight:600">Previous Status:</td><td>${prevState}${prevHttp ? ` (HTTP ${prevHttp})` : ""}</td></tr>
+                  <tr><td style="padding:4px 0;font-weight:600">New Status:</td><td><strong>DOWN</strong></td></tr>
                   <tr><td style="padding:4px 0;font-weight:600">Incident ID:</td><td>${incident.incident_ref}</td></tr>
-                  <tr><td style="padding:4px 0;font-weight:600">Detected At:</td><td>${nowIso}</td></tr>
-                  <tr><td style="padding:4px 0;font-weight:600">Last Successful Check:</td><td>${domain.last_success_at ?? "Never recorded"}</td></tr>
-                  <tr><td style="padding:4px 0;font-weight:600">HTTP Status:</td><td>${result.status_code ?? "Unavailable"}</td></tr>
-                  <tr><td style="padding:4px 0;font-weight:600">Response Time:</td><td>${result.response_time_ms !== null ? `${result.response_time_ms}ms` : "Unavailable"}</td></tr>
+                  <tr><td style="padding:4px 0;font-weight:600">Last Successful HTTP 200 Check:</td><td>${domain.last_success_at ?? "Never recorded"}</td></tr>
+                  <tr><td style="padding:4px 0;font-weight:600">Failure Detected At:</td><td>${nowIso}</td></tr>
+                  <tr><td style="padding:4px 0;font-weight:600">HTTP Response:</td><td>${result.status_code !== null ? `HTTP ${result.status_code}` : "No HTTP response"}</td></tr>
                   <tr><td style="padding:4px 0;font-weight:600">DNS Status:</td><td>${result.dns_status}</td></tr>
                   <tr><td style="padding:4px 0;font-weight:600">SSL/TLS Status:</td><td>${result.tls_status}</td></tr>
                   <tr><td style="padding:4px 0;font-weight:600">Failure Reason:</td><td>${result.error ?? "Connection failed"}</td></tr>
                 </table>
                 ${screenshotSection}
                 <p style="margin:14px 0"><a href="${incidentUrl}" style="display:inline-block;background:#dc2626;color:#ffffff;padding:8px 14px;border-radius:8px;text-decoration:none;font-size:13px">View Incident ${incident.incident_ref}</a></p>
-                <p style="color:#334155;font-size:13px"><strong>Recommended Action:</strong> Investigate the hosting provider, DNS configuration, web server availability, and SSL/TLS configuration.</p>
                 <p style="color:#64748b;font-size:12px">Regards,<br/>DomainPulses Security Monitoring</p>
               </div>`;
 
@@ -1075,8 +1012,8 @@ Deno.serve(async (req: Request) => {
                 incidentId: incident.id,
                 incidentRef: incident.incident_ref,
                 alertType: "website_offline",
-                previousStatus: domain.last_status ?? "up",
-                newStatus: "down",
+                previousStatus: prevState,
+                newStatus: "DOWN",
                 recipient,
                 alertsEnabled,
                 subject,
@@ -1097,8 +1034,8 @@ Deno.serve(async (req: Request) => {
                 incidentRef: incident.incident_ref,
                 eventType: mailRes.status === "disabled" ? "email_skipped_disabled" : "email_dispatched",
                 title: mailRes.delivered
-                  ? `Downtime email alert accepted by provider for ${recipient}`
-                  : `Downtime email alert ${mailRes.status}: ${mailRes.error ?? "not delivered"}`,
+                  ? `Downtime email accepted by provider for ${recipient}`
+                  : `Downtime email ${mailRes.status}: ${mailRes.error ?? "not delivered"}`,
                 details: { recipient, delivery_status: mailRes.status, provider_message_id: mailRes.messageId, error: mailRes.error },
               });
             }
@@ -1116,24 +1053,19 @@ Deno.serve(async (req: Request) => {
 
     return new Response(
       JSON.stringify({
+        policy: "Two-layer availability & health (HTTP 200-499 transport REACHABLE with exact health status; confirmed DOWN only on sustained 5xx or DNS/TCP/TLS failure)",
         checked: results.length,
         up: upCount,
         down: downCount,
         results,
       }),
-      {
-        status: 200,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      }
+      { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return new Response(
       JSON.stringify({ error: message }),
-      {
-        status: 500,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      }
+      { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
     );
   }
 });

@@ -1,4 +1,4 @@
-import { supabase, type AdminAuditLog, type Domain, type DomainIntel, type BrandAbuseAlert, type CveFinding, type BrandKeyword, type BrandWatchDomain, type BrandWatchRun, type SupportTicket, type TicketMessage, type TicketPriority, type TicketStatus, type EmailAlert, type MonitoringIncident, type IncidentEvent, type FounderProfile, type Profile, type MembershipStatus } from '@/lib/supabase';
+import { supabase, type AdminAuditLog, type Domain, type DomainIntel, type DomainStatusTransition, type BrandAbuseAlert, type CveFinding, type BrandKeyword, type BrandWatchDomain, type BrandWatchRun, type SupportTicket, type TicketMessage, type TicketPriority, type TicketStatus, type EmailAlert, type MonitoringIncident, type IncidentEvent, type FounderProfile, type Profile, type MembershipStatus, type ScreenshotProviderConfig, type ApiVoidProviderConfig } from '@/lib/supabase';
 import { normalizeUrl, normalizeDomainName } from '@/lib/format';
 
 export function userFacingError(error: unknown, fallback = 'Something went wrong. Please try again.'): string {
@@ -768,8 +768,155 @@ export async function fetchAdminAuditLogs(limit = 50): Promise<AdminAuditLog[]> 
     .select('*')
     .order('created_at', { ascending: false })
     .limit(limit);
-  if (error) throw error;
+  if (error) {
+    if (isMissingSchemaError(error)) return [];
+    throw error;
+  }
   return (data ?? []) as AdminAuditLog[];
+}
+
+export async function fetchDomainTransitions(allUsers = false): Promise<DomainStatusTransition[]> {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return [];
+  let q = supabase
+    .from('domain_status_transitions')
+    .select('*')
+    .order('transitioned_at', { ascending: false })
+    .limit(200);
+  if (!allUsers) {
+    q = q.eq('user_id', user.id);
+  }
+  const { data, error } = await q;
+  if (error) {
+    if (isMissingSchemaError(error)) return [];
+    throw error;
+  }
+  return (data ?? []) as DomainStatusTransition[];
+}
+
+export interface ScreenshotConfigStatusResponse {
+  ok: boolean;
+  provider: string;
+  provider_website: string;
+  docs_url: string;
+  env_var_name: string;
+  is_configured: boolean;
+  fallback_provider: string;
+  fallback_env_var: string;
+  fallback_configured: boolean;
+  fallback_healthy?: boolean | null;
+  fallback_error?: string | null;
+  test_status?: 'valid' | 'invalid' | 'missing' | 'error';
+  test_error?: string | null;
+  config: ScreenshotProviderConfig | null;
+  capture_stats: {
+    total_incidents: number;
+    captured_count: number;
+    failed_count: number;
+    last_30d_captured: number;
+  };
+}
+
+async function callAdminScreenshotConfig(mode: 'status' | 'test_connection'): Promise<ScreenshotConfigStatusResponse> {
+  const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/admin-screenshot-config`;
+  const response = await fetchEdgeWithAuth(
+    url,
+    {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+      timeoutMs: 25000,
+    },
+    true,
+    0,
+  );
+  const json = await response.json().catch(() => ({})) as { error?: string } & Partial<ScreenshotConfigStatusResponse>;
+  if (!response.ok) {
+    throw new Error(json.error || `Request failed (HTTP ${response.status})`);
+  }
+  return json as ScreenshotConfigStatusResponse;
+}
+
+export function fetchScreenshotConfigStatus(): Promise<ScreenshotConfigStatusResponse> {
+  return callAdminScreenshotConfig('status');
+}
+
+export function testScreenshotProviderConnection(): Promise<ScreenshotConfigStatusResponse> {
+  return callAdminScreenshotConfig('test_connection');
+}
+
+export interface ApiVoidConfigStatusResponse {
+  ok: boolean;
+  provider: string;
+  provider_website: string;
+  docs_url: string;
+  env_var_name: string;
+  is_configured: boolean;
+  connection_status?: 'connected' | 'failed' | 'untested' | 'missing';
+  account_auth_status?: 'valid' | 'invalid' | 'unknown' | 'missing';
+  parked_api_status?:
+    | 'available'
+    | 'permission_denied'
+    | 'insufficient_credits'
+    | 'ip_restricted'
+    | 'error'
+    | 'unknown'
+    | 'missing';
+  plan_name?: string | null;
+  available_credits?: number | null;
+  credits_used?: number | null;
+  last_http_status?: number | null;
+  last_tested_at?: string | null;
+  last_success_at?: string | null;
+  last_error?: string | null;
+  last_error_details?: Record<string, unknown> | null;
+  parked_sample?: {
+    host?: string | null;
+    parked_domain?: boolean | null;
+    a_records_found?: boolean | null;
+    ns_records_found?: boolean | null;
+    mx_records_found?: boolean | null;
+    txt_records_found?: boolean | null;
+    elapsed_ms?: number | null;
+  } | null;
+  config: ApiVoidProviderConfig | null;
+}
+
+async function callAdminApiVoidConfig(
+  mode: 'status' | 'test_auth' | 'test_parked' | 'test_connection',
+  testHost?: string,
+): Promise<ApiVoidConfigStatusResponse> {
+  const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/admin-apivoid-config`;
+  const response = await fetchEdgeWithAuth(
+    url,
+    {
+      method: 'POST',
+      body: JSON.stringify({ mode, ...(testHost ? { test_host: testHost } : {}) }),
+      timeoutMs: 25000,
+    },
+    true,
+    0,
+  );
+  const json = await response.json().catch(() => ({})) as { error?: string } & Partial<ApiVoidConfigStatusResponse>;
+  if (!response.ok) {
+    throw new Error(json.error || `Request failed (HTTP ${response.status})`);
+  }
+  return json as ApiVoidConfigStatusResponse;
+}
+
+export function fetchApiVoidConfigStatus(): Promise<ApiVoidConfigStatusResponse> {
+  return callAdminApiVoidConfig('status');
+}
+
+export function testApiVoidAuth(): Promise<ApiVoidConfigStatusResponse> {
+  return callAdminApiVoidConfig('test_auth');
+}
+
+export function testApiVoidParkedDomain(testHost?: string): Promise<ApiVoidConfigStatusResponse> {
+  return callAdminApiVoidConfig('test_parked', testHost);
+}
+
+export function testApiVoidProviderConnection(testHost?: string): Promise<ApiVoidConfigStatusResponse> {
+  return callAdminApiVoidConfig('test_connection', testHost);
 }
 
 // ---------- Founder profile (About page) ----------

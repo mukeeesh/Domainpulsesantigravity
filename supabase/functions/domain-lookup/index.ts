@@ -1,4 +1,9 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import {
+  callApiVoidEndpoint,
+  fetchApiVoidParkedDomain,
+  normalizeApiVoidHost,
+} from "../_shared/apivoid.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -215,13 +220,14 @@ function emptySsl(
   };
 }
 
-function classifyHttpError(provider: string, status: number): { message: string; retryable: boolean } {
-  if (status === 400) return { message: `${provider} rejected the request parameters (HTTP 400).`, retryable: false };
-  if (status === 401 || status === 403) return { message: `${provider} authentication failed or API key lacks permission (HTTP ${status}).`, retryable: false };
-  if (status === 404) return { message: `Record not found in ${provider} (HTTP 404).`, retryable: false };
-  if (status === 429) return { message: `${provider} rate limit or quota exceeded (HTTP 429).`, retryable: true };
-  if (status >= 500) return { message: `${provider} upstream service error (HTTP ${status}).`, retryable: true };
-  return { message: `${provider} returned HTTP ${status}.`, retryable: false };
+function classifyHttpError(provider: string, status: number, upstreamDetail?: string | null): { message: string; retryable: boolean } {
+  const suffix = upstreamDetail ? `: ${upstreamDetail}` : ".";
+  if (status === 400) return { message: `${provider} rejected the request parameters (HTTP 400)${suffix}`, retryable: false };
+  if (status === 401 || status === 403) return { message: `${provider} authentication failed or API key lacks permission (HTTP ${status})${suffix}`, retryable: false };
+  if (status === 404) return { message: `Record not found in ${provider} (HTTP 404)${suffix}`, retryable: false };
+  if (status === 429) return { message: `${provider} rate limit or quota exceeded (HTTP 429)${suffix}`, retryable: true };
+  if (status >= 500) return { message: `${provider} upstream service error (HTTP ${status})${suffix}`, retryable: true };
+  return { message: `${provider} returned HTTP ${status}${suffix}`, retryable: false };
 }
 
 async function fetchJsonWithRetry<T>(
@@ -248,7 +254,24 @@ async function fetchJsonWithRetry<T>(
         }
       }
 
-      const classified = classifyHttpError(opts.provider, resp.status);
+      let upstreamDetail: string | null = null;
+      try {
+        const rawErr = await resp.text();
+        if (rawErr) {
+          try {
+            const parsed = JSON.parse(rawErr) as Record<string, unknown>;
+            const candidate = parsed.error ?? parsed.message ?? parsed.detail;
+            if (typeof candidate === "string" && candidate.trim()) {
+              upstreamDetail = candidate.trim().slice(0, 200);
+            }
+          } catch {
+            const clean = rawErr.replace(/\s+/g, " ").trim();
+            if (clean && !clean.startsWith("<")) upstreamDetail = clean.slice(0, 160);
+          }
+        }
+      } catch { /* ignore body read error */ }
+
+      const classified = classifyHttpError(opts.provider, resp.status, upstreamDetail);
       if (!classified.retryable || attempt === maxRetries) {
         return { ok: false, status: resp.status, data: null, error: classified.message };
       }
@@ -716,8 +739,9 @@ async function fetchApiVoidDomainReputationFallback(
 ): Promise<{ reputation: Reputation | null; source: ThreatSourceStatus | null }> {
   if (!apiKey) return { reputation: null, source: null };
   const checkedAt = new Date().toISOString();
+  const host = normalizeApiVoidHost(domain) ?? domain;
 
-  const resp = await fetchJsonWithRetry<{
+  const resp = await callApiVoidEndpoint<{
     success?: boolean;
     error?: string | null;
     data?: {
@@ -731,15 +755,14 @@ async function fetchApiVoidDomainReputationFallback(
         };
       };
     };
-  }>(
-    "https://api.apivoid.com/v2/domain-reputation",
-    {
-      method: "POST",
-      headers: { "X-API-Key": apiKey, "Content-Type": "application/json" },
-      body: JSON.stringify({ host: domain }),
-    },
-    { provider: "APIVoid Domain Reputation", timeoutMs: 10000, maxRetries: 1 },
-  );
+  }>({
+    endpoint: "https://api.apivoid.com/v2/domain-reputation",
+    provider: "APIVoid Domain Reputation",
+    apiKey,
+    payload: { host },
+    timeoutMs: 10000,
+    maxRetries: 1,
+  });
 
   if (!resp.ok || !resp.data?.data?.report) {
     return {
@@ -908,7 +931,8 @@ async function fetchSslInfo(
   const apiKey = Deno.env.get("APIVOID_API_KEY")?.trim();
 
   if (apiKey) {
-    const resp = await fetchJsonWithRetry<{
+    const host = normalizeApiVoidHost(domain) ?? domain;
+    const resp = await callApiVoidEndpoint<{
       certificate?: {
         found?: boolean;
         debug_message?: string;
@@ -935,15 +959,14 @@ async function fetchSslInfo(
           extensions?: { subject_alternative_name?: string; alternative_names?: string[] };
         };
       };
-    }>(
-      "https://api.apivoid.com/v2/ssl-info",
-      {
-        method: "POST",
-        headers: { "X-API-Key": apiKey, "Content-Type": "application/json" },
-        body: JSON.stringify({ host: domain }),
-      },
-      { provider: "APIVoid SSL Info", timeoutMs: 10000, maxRetries: 1 },
-    );
+    }>({
+      endpoint: "https://api.apivoid.com/v2/ssl-info",
+      provider: "APIVoid SSL Info",
+      apiKey,
+      payload: { host },
+      timeoutMs: 10000,
+      maxRetries: 1,
+    });
 
     const cert = resp.data?.certificate;
     if (resp.ok && cert && cert.found) {
@@ -1274,70 +1297,100 @@ function detectParked(dns: DnsRecords, preview: SitePreview, whois: WhoisInfo): 
 }
 
 interface ApiVoidParked {
+  status: "verified" | "cached" | "fallback" | "unavailable";
   isParked: boolean | null;
   isInactive: boolean | null;
   isForSale: boolean | null;
+  aRecordsFound: boolean | null;
+  nsRecordsFound: boolean | null;
+  mxRecordsFound: boolean | null;
+  txtRecordsFound: boolean | null;
+  elapsedMs: number | null;
+  fallbackUsed: boolean;
+  fallbackNote: string | null;
   dns: { A: string[]; NS: string[]; MX: string[]; TXT: string[] } | null;
   source: "apivoid" | "builtin";
   error: string | null;
+  diagnosisCode: string | null;
+  httpStatus: number | null;
 }
 
-async function apiVoidParkedCheck(domain: string, builtin: ParkedResult, dns: DnsRecords): Promise<ApiVoidParked> {
-  const apiKey = Deno.env.get("APIVOID_API_KEY")?.trim();
+async function apiVoidParkedCheck(
+  domain: string,
+  builtin: ParkedResult,
+  dns: DnsRecords,
+  apiKey: string | undefined,
+): Promise<ApiVoidParked> {
+  const dnsSnapshot = {
+    A: dns.A,
+    NS: dns.NS,
+    MX: dns.MX.map((m) => `${m.priority} ${m.host}`),
+    TXT: dns.TXT,
+  };
+  const verifiedForSale = builtin.isForSale ? true : null;
+
   if (!apiKey) {
     return {
+      status: "fallback",
       isParked: builtin.isParked,
       isInactive: null,
-      isForSale: builtin.isForSale,
-      dns: null,
+      isForSale: verifiedForSale,
+      aRecordsFound: null,
+      nsRecordsFound: null,
+      mxRecordsFound: null,
+      txtRecordsFound: null,
+      elapsedMs: null,
+      fallbackUsed: true,
+      fallbackNote: builtin.reason ?? "Built-in heuristics detected no parking signals.",
+      dns: dnsSnapshot,
       source: "builtin",
       error: null,
+      diagnosisCode: "missing_key",
+      httpStatus: null,
     };
   }
 
-  const resp = await fetchJsonWithRetry<{
-    parked_domain?: boolean;
-    is_for_sale?: boolean;
-    a_records_found?: boolean;
-    ns_records_found?: boolean;
-    mx_records_found?: boolean;
-    txt_records_found?: boolean;
-  }>(
-    "https://api.apivoid.com/v2/parked-domain",
-    {
-      method: "POST",
-      headers: { "X-API-Key": apiKey, "Content-Type": "application/json" },
-      body: JSON.stringify({ host: domain }),
-    },
-    { provider: "APIVoid Parked Domain", timeoutMs: 10000, maxRetries: 1 },
-  );
+  const res = await fetchApiVoidParkedDomain(apiKey, domain);
 
-  if (!resp.ok || !resp.data) {
+  if (!res.ok || res.parkedDomain === null) {
+    // API errors must never become "Parked: No" — preserve null unless built-in positively flags parking
     return {
-      isParked: builtin.isParked,
+      status: builtin.isParked ? "fallback" : "unavailable",
+      isParked: builtin.isParked ? true : null,
       isInactive: null,
-      isForSale: builtin.isForSale,
-      dns: null,
+      isForSale: verifiedForSale,
+      aRecordsFound: null,
+      nsRecordsFound: null,
+      mxRecordsFound: null,
+      txtRecordsFound: null,
+      elapsedMs: null,
+      fallbackUsed: true,
+      fallbackNote: builtin.reason ?? "Built-in heuristics detected no parking signals.",
+      dns: dnsSnapshot,
       source: "builtin",
-      error: resp.error ?? "APIVoid parked check failed",
+      error: res.error ?? "APIVoid Parked Domain check unavailable.",
+      diagnosisCode: res.errorDetails?.code ?? "upstream_error",
+      httpStatus: res.status,
     };
   }
 
-  const d = resp.data;
-  const apivoidParked = typeof d.parked_domain === "boolean" ? d.parked_domain : builtin.isParked;
-  const apivoidForSale = typeof d.is_for_sale === "boolean" ? d.is_for_sale : builtin.isForSale;
   return {
-    isParked: apivoidParked || builtin.isParked,
-    isInactive: typeof d.a_records_found === "boolean" ? !d.a_records_found : null,
-    isForSale: apivoidForSale || builtin.isForSale,
-    dns: {
-      A: dns.A,
-      NS: dns.NS,
-      MX: dns.MX.map((m) => `${m.priority} ${m.host}`),
-      TXT: dns.TXT,
-    },
+    status: "verified",
+    isParked: res.parkedDomain,
+    isInactive: typeof res.aRecordsFound === "boolean" ? !res.aRecordsFound : null,
+    isForSale: verifiedForSale,
+    aRecordsFound: res.aRecordsFound,
+    nsRecordsFound: res.nsRecordsFound,
+    mxRecordsFound: res.mxRecordsFound,
+    txtRecordsFound: res.txtRecordsFound,
+    elapsedMs: res.elapsedMs,
+    fallbackUsed: false,
+    fallbackNote: null,
+    dns: dnsSnapshot,
     source: "apivoid",
     error: null,
+    diagnosisCode: "ok",
+    httpStatus: res.status,
   };
 }
 
@@ -1599,7 +1652,8 @@ Deno.serve(async (req: Request) => {
     }
 
     const domainId = typeof body?.domain_id === "string" ? body.domain_id.trim() : "";
-    const rawDomainName = typeof body?.domain_name === "string" ? body.domain_name.trim().toLowerCase().replace(/^www\./, "") : "";
+    const rawDomainInput = typeof body?.domain_name === "string" ? body.domain_name : "";
+    const rawDomainName = normalizeApiVoidHost(rawDomainInput) ?? "";
     const domainUrl = typeof body?.domain_url === "string" ? body.domain_url.trim() : undefined;
     const forceRefresh = body?.force === true;
 
@@ -1691,40 +1745,60 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    // Serve fresh cached intelligence when within TTL unless force refresh requested
-    if (!forceRefresh) {
-      const { data: cachedRow } = await supabase
-        .from("domain_intel")
-        .select("*")
-        .eq("domain_id", domainId)
-        .maybeSingle();
-
-      if (cachedRow) {
-        const cached = cachedRow as Record<string, unknown>;
-        const updatedMs = typeof cached.updated_at === "string" ? new Date(cached.updated_at).getTime() : 0;
-        const cachedRep = cached.reputation as Reputation | null;
-        const cachedParked = cached.parked_check as { is_for_sale?: boolean; error?: string | null } | null;
-        const hasValidCache =
-          Date.now() - updatedMs < CACHE_TTL_MS &&
-          Boolean(cachedRep) &&
-          cachedRep?.error === null &&
-          Boolean(cached.ssl_info) &&
-          cachedParked?.is_for_sale !== undefined &&
-          !/APIVoid error 404/i.test(cachedParked?.error ?? "");
-
-        if (hasValidCache) {
-          const derived = deriveClassification(cachedRep!);
-          return jsonResponse({
-            ...cached,
-            reputation_badge: derived.badge,
-            cached: true,
-          }, 200);
-        }
-      }
-    }
-
     const vtKey = Deno.env.get("VIRUSTOTAL_API_KEY")?.trim();
     const apiVoidKey = Deno.env.get("APIVOID_API_KEY")?.trim();
+
+    const { data: existingIntelRow } = await supabase
+      .from("domain_intel")
+      .select("*")
+      .eq("domain_id", domainId)
+      .maybeSingle();
+
+    interface StoredParkedCheck {
+      source?: "apivoid" | "builtin";
+      status?: "verified" | "cached" | "fallback" | "unavailable";
+      is_parked?: boolean | null;
+      is_inactive?: boolean | null;
+      is_for_sale?: boolean | null;
+      a_records_found?: boolean | null;
+      ns_records_found?: boolean | null;
+      mx_records_found?: boolean | null;
+      txt_records_found?: boolean | null;
+      elapsed_ms?: number | null;
+      dns?: { A: string[]; NS: string[]; MX: string[]; TXT: string[] } | null;
+      reason?: string | null;
+      error?: string | null;
+      checked_at?: string;
+    }
+
+    const previousParked = (existingIntelRow as { parked_check?: StoredParkedCheck | null } | null)?.parked_check ?? null;
+
+    // Serve fresh cached intelligence when within TTL unless force refresh requested
+    if (!forceRefresh && existingIntelRow) {
+      const cached = existingIntelRow as Record<string, unknown>;
+      const updatedMs = typeof cached.updated_at === "string" ? new Date(cached.updated_at).getTime() : 0;
+      const cachedRep = cached.reputation as Reputation | null;
+      const cachedParkedOk = apiVoidKey
+        ? previousParked?.source === "apivoid" &&
+          !previousParked?.error &&
+          typeof previousParked?.is_parked === "boolean"
+        : !previousParked?.error && previousParked?.is_parked !== undefined;
+      const hasValidCache =
+        Date.now() - updatedMs < CACHE_TTL_MS &&
+        Boolean(cachedRep) &&
+        cachedRep?.error === null &&
+        Boolean(cached.ssl_info) &&
+        cachedParkedOk;
+
+      if (hasValidCache) {
+        const derived = deriveClassification(cachedRep!);
+        return jsonResponse({
+          ...cached,
+          reputation_badge: derived.badge,
+          cached: true,
+        }, 200);
+      }
+    }
 
     // Primary parallel lookups
     const [rdapResult, dnsResult, vtResult, sitePreview] = await Promise.all([
@@ -1756,7 +1830,7 @@ Deno.serve(async (req: Request) => {
       fetchIpReputation(resolvedIp, vtKey),
       fetchSslInfo(rawDomainName, vtResult.extra.lastHttpsCertificate),
       detectBrandAbuse(rawDomainName, whois, sitePreview),
-      apiVoidParkedCheck(rawDomainName, builtinParked, dns),
+      apiVoidParkedCheck(rawDomainName, builtinParked, dns, apiVoidKey),
     ]);
 
     if (avRepFallback.source) sources.push(avRepFallback.source);
@@ -1766,34 +1840,83 @@ Deno.serve(async (req: Request) => {
 
     const traceroute = buildTraceRoute(rawDomainName, dns);
     sources.push(ipRepResult.source, sslResult.source);
-    if (apiVoidKey) {
+    if (!apiVoidKey) {
       sources.push({
         name: "APIVoid Parked Domain v2",
-        role: "Parked & for-sale detection",
+        role: "Parked domain detection",
+        status: "unavailable",
+        detail: "Not Configured",
+        checked_at: new Date().toISOString(),
+      });
+    } else {
+      let avDetail: string;
+      if (parkedCheck.source === "apivoid") {
+        avDetail = `Connected · Parked: ${parkedCheck.isParked ? "Yes" : "No"}`;
+      } else if (
+        parkedCheck.httpStatus === 401 ||
+        parkedCheck.httpStatus === 403 ||
+        parkedCheck.diagnosisCode === "auth_invalid" ||
+        parkedCheck.diagnosisCode === "permission_denied" ||
+        parkedCheck.diagnosisCode === "ip_restricted" ||
+        parkedCheck.diagnosisCode === "insufficient_credits"
+      ) {
+        avDetail = `Permission / Authentication Error — ${parkedCheck.error ?? "HTTP 403"}`;
+      } else if (parkedCheck.httpStatus === 429 || parkedCheck.diagnosisCode === "rate_limited") {
+        avDetail = `Rate Limited — ${parkedCheck.error ?? "HTTP 429"}`;
+      } else if (
+        (parkedCheck.httpStatus !== null && parkedCheck.httpStatus >= 500) ||
+        parkedCheck.diagnosisCode === "upstream_error" ||
+        parkedCheck.diagnosisCode === "network_error"
+      ) {
+        avDetail = `Provider Temporarily Unavailable — ${parkedCheck.error ?? "Transient upstream error"}`;
+      } else {
+        avDetail = parkedCheck.error ?? "Parked Domain Check Unavailable";
+      }
+      sources.push({
+        name: "APIVoid Parked Domain v2",
+        role: "Parked domain detection",
         status: parkedCheck.source === "apivoid" ? "ok" : "error",
-        detail: parkedCheck.source === "apivoid"
-          ? `Parked: ${parkedCheck.isParked ? "Yes" : "No"}`
-          : (parkedCheck.error ?? "APIVoid unavailable — built-in engine used"),
+        detail: avDetail,
         checked_at: new Date().toISOString(),
       });
     }
 
     const sslInfo = sslResult.ssl;
 
-    const healthy200 =
+    const preservePreviousApiVoid =
+      parkedCheck.source !== "apivoid" &&
+      parkedCheck.error !== null &&
+      previousParked?.source === "apivoid" &&
+      typeof previousParked?.is_parked === "boolean" &&
+      !previousParked?.error;
+
+    const healthy200NoError =
       sitePreview.status_code !== null &&
       sitePreview.status_code >= 200 &&
       sitePreview.status_code < 300 &&
       builtinParked.reason === null &&
-      parkedCheck.source !== "apivoid";
-    const finalParked = healthy200 ? false : (parkedCheck.isParked ?? builtinParked.isParked);
-    const finalForSale = Boolean(parkedCheck.isForSale || builtinParked.isForSale);
-    const parkedReason = healthy200
+      parkedCheck.source !== "apivoid" &&
+      parkedCheck.error === null;
+
+    const finalParked: boolean | null = preservePreviousApiVoid
+      ? (previousParked?.is_parked ?? null)
+      : healthy200NoError
+      ? false
+      : parkedCheck.isParked;
+
+    const finalForSale: boolean | null =
+      builtinParked.isForSale || (preservePreviousApiVoid && previousParked?.is_for_sale === true)
+        ? true
+        : null;
+
+    const parkedReason = preservePreviousApiVoid
+      ? (previousParked?.reason ?? null)
+      : healthy200NoError
       ? null
-      : finalParked || finalForSale
+      : finalParked === true || finalForSale === true
       ? (parkedCheck.source === "apivoid" && !builtinParked.reason
-        ? `APIVoid parked-domain check${finalForSale ? " — listed for sale" : parkedCheck.isInactive ? " — inactive" : ""}`
-        : builtinParked.reason ?? `APIVoid parked-domain check${finalForSale ? " — listed for sale" : ""}`)
+        ? `APIVoid v2 confirmed parked domain${parkedCheck.isInactive ? " (no A records)" : ""}`
+        : builtinParked.reason ?? `APIVoid v2 confirmed parked domain`)
       : null;
 
     const nowIso = new Date().toISOString();
@@ -1934,9 +2057,9 @@ Deno.serve(async (req: Request) => {
 
     // Update domain metadata (parked status, reputation badge, SSL expiry)
     const domainUpdate: Record<string, unknown> = {
-      is_parked: finalParked || finalForSale,
+      is_parked: finalParked === true || finalForSale === true ? true : finalParked === false ? false : null,
       parked_reason: parkedReason,
-      parked_checked_at: nowIso,
+      parked_checked_at: preservePreviousApiVoid ? (previousParked?.checked_at ?? nowIso) : nowIso,
       reputation_badge: reputationBadge,
     };
     if (sslInfo.valid_to) {
@@ -1949,16 +2072,51 @@ Deno.serve(async (req: Request) => {
       .eq("id", domainId);
     if (domainUpdateError) console.error("Domain update error:", domainUpdateError);
 
-    const parkedIntel = {
-      source: parkedCheck.source,
-      is_parked: finalParked,
-      is_inactive: parkedCheck.isInactive,
-      is_for_sale: finalForSale,
-      dns: parkedCheck.dns,
-      reason: parkedReason,
-      error: parkedCheck.error,
-      checked_at: nowIso,
-    };
+    const parkedIntel = preservePreviousApiVoid
+      ? {
+          source: "apivoid" as const,
+          status: "cached" as const,
+          cached: true,
+          cached_at: previousParked?.checked_at ?? nowIso,
+          fallback_used: false,
+          fallback_note: parkedCheck.fallbackNote,
+          is_parked: previousParked?.is_parked ?? null,
+          is_inactive: previousParked?.is_inactive ?? null,
+          is_for_sale: finalForSale,
+          a_records_found: previousParked?.a_records_found ?? null,
+          ns_records_found: previousParked?.ns_records_found ?? null,
+          mx_records_found: previousParked?.mx_records_found ?? null,
+          txt_records_found: previousParked?.txt_records_found ?? null,
+          elapsed_ms: previousParked?.elapsed_ms ?? null,
+          dns: previousParked?.dns ?? parkedCheck.dns,
+          reason: parkedReason,
+          error: parkedCheck.error,
+          diagnosis_code: parkedCheck.diagnosisCode,
+          last_error_at: nowIso,
+          checked_at: previousParked?.checked_at ?? nowIso,
+        }
+      : {
+          source: parkedCheck.source,
+          status: parkedCheck.status,
+          cached: false,
+          cached_at: null,
+          fallback_used: parkedCheck.fallbackUsed,
+          fallback_note: parkedCheck.fallbackNote,
+          is_parked: finalParked,
+          is_inactive: parkedCheck.isInactive,
+          is_for_sale: finalForSale,
+          a_records_found: parkedCheck.aRecordsFound,
+          ns_records_found: parkedCheck.nsRecordsFound,
+          mx_records_found: parkedCheck.mxRecordsFound,
+          txt_records_found: parkedCheck.txtRecordsFound,
+          elapsed_ms: parkedCheck.elapsedMs,
+          dns: parkedCheck.dns,
+          reason: parkedReason,
+          error: parkedCheck.error,
+          diagnosis_code: parkedCheck.diagnosisCode,
+          last_error_at: parkedCheck.error ? nowIso : null,
+          checked_at: nowIso,
+        };
 
     const baseIntelData = {
       domain_id: domainId,

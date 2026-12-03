@@ -18,7 +18,7 @@ export function StatsOverview({ total, up, down, unknown }: StatsOverviewProps) 
       ring: 'ring-primary-500/20',
     },
     {
-      label: 'Online',
+      label: 'Reachable',
       value: up,
       icon: CheckCircle2,
       color: 'text-accent-400',

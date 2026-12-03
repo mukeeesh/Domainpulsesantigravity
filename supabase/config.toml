@@ -29,3 +29,7 @@ entrypoint = "./functions/ai-chat/index.ts"
 [functions.auth-signup]
 verify_jwt = false
 entrypoint = "./functions/auth-signup/index.ts"
+
+[functions.admin-apivoid-config]
+verify_jwt = false
+entrypoint = "./functions/admin-apivoid-config/index.ts"

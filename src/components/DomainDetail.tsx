@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { X, Trash2, ExternalLink, Clock, Server, ShieldCheck, Activity, Ban, Bug, Loader2, RefreshCw, FileSpreadsheet, FileText as FileTextIcon, ShieldOff, Tag, Mail, CheckCircle2, AlertCircle } from 'lucide-react';
+import { X, Trash2, ExternalLink, Clock, Server, ShieldCheck, Activity, Bug, Loader2, RefreshCw, FileSpreadsheet, FileText as FileTextIcon, ShieldOff, Tag, Mail, CheckCircle2, AlertCircle } from 'lucide-react';
 import type { Domain, Check, CveFinding, DomainIntel } from '@/lib/supabase';
 import { fetchDomainChecks, fetchCveFindings, scanCves, fetchDomainIntel, lookupDomainIntel, updateDomainAlertEmail, getAlertEmail, sendTestAlertEmail, userFacingError } from '@/lib/api';
 import { buildCveRows, rowsToCsv, rowsToXlsx, downloadFile } from '@/lib/cveExport';
@@ -8,6 +8,7 @@ import { ReputationBadgeBadge, ReputationReportModal } from '@/components/Reputa
 import { deriveReputationBadge } from '@/lib/reputation';
 import { formatRelativeTime, formatResponseTime, getUptimePercentage, formatTimestampShort, computeDowntimePeriods, formatDuration } from '@/lib/format';
 import { deriveSslDisplayState } from '@/lib/sslDisplay';
+import { deriveDomainMonitorPresentation } from '@/lib/domainStatus';
 import { useApp } from '@/lib/theme';
 
 interface DomainDetailProps {
@@ -175,7 +176,10 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
     }
   };
 
-  const is403 = domain.last_status_code === 403;
+  const monitor = useMemo(
+    () => deriveDomainMonitorPresentation(domain, { showParked: headerParked, showForSale: headerForSale }),
+    [domain, headerParked, headerForSale],
+  );
 
   const uptime = useMemo(() => getUptimePercentage(checks), [checks]);
   const sslState = useMemo(
@@ -191,12 +195,7 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
 
   const downtimePeriods = useMemo(() => computeDowntimePeriods(checks as Array<{ status: string; checked_at: string }>), [checks]);
 
-  const statusColor =
-    domain.last_status === 'up'
-      ? 'bg-accent-500'
-      : domain.last_status === 'down'
-      ? 'bg-error-500'
-      : 'bg-slate-500';
+  const statusColor = monitor.dot;
 
   return (
     <div
@@ -256,16 +255,18 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
         </div>
 
         <div className="p-6">
-          {is403 && (
-            <div className="mb-6 flex items-start gap-3 rounded-xl border border-error-500/30 bg-error-500/10 px-4 py-3">
-              <Ban className="mt-0.5 h-5 w-5 shrink-0 text-error-400" />
+          {monitor.diagnosticNote && (
+            <div className={`mb-6 flex items-start gap-3 rounded-xl border px-4 py-3 ${
+              monitor.isOffline
+                ? 'border-error-500/30 bg-error-500/10'
+                : 'border-amber-500/30 bg-amber-500/10'
+            }`}>
+              <AlertCircle className={`mt-0.5 h-5 w-5 shrink-0 ${monitor.isOffline ? 'text-error-400' : 'text-amber-400'}`} />
               <div>
-                <p className="text-sm font-semibold text-error-400">HTTP 403 – Forbidden</p>
-                <p className="mt-1 text-xs text-slate-400">
-                  {domain.last_status === 'up'
-                    ? 'The site is live but blocks automated checks. Uptime may still be real — verify manually if unexpected.'
-                    : 'Access is forbidden. The server refuses to serve content.'}
+                <p className={`text-sm font-semibold ${monitor.isOffline ? 'text-error-400' : 'text-amber-300'}`}>
+                  {monitor.label}{monitor.httpLabel ? ` (${monitor.httpLabel})` : ''} · Health: {monitor.healthStatus}
                 </p>
+                <p className="mt-1 text-xs text-slate-300">{monitor.diagnosticNote}</p>
               </div>
             </div>
           )}

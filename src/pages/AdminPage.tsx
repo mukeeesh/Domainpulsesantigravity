@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Users, Loader2, AlertCircle, ShieldCheck, ShieldX, Mail, RefreshCw, Save,
-  Trash2, X, ShieldAlert, History, Crown, UserCheck,
+  Trash2, X, ShieldAlert, History, Crown, UserCheck, Camera, CheckCircle2, KeyRound, ExternalLink,
 } from 'lucide-react';
 import {
   fetchProfiles, setMembership, adminDeleteUser, fetchAdminAuditLogs,
   updateFounderProfile, fetchFounderProfile,
+  fetchScreenshotConfigStatus, testScreenshotProviderConnection, type ScreenshotConfigStatusResponse,
+  fetchApiVoidConfigStatus, testApiVoidAuth, testApiVoidParkedDomain, type ApiVoidConfigStatusResponse,
 } from '@/lib/api';
 import type { AdminAuditLog, Profile, MembershipStatus, FounderProfile } from '@/lib/supabase';
 import { useApp } from '@/lib/theme';
@@ -13,28 +15,38 @@ import { formatTimestamp, formatRelativeTime } from '@/lib/format';
 import { EmailAlertsDashboard } from '@/components/EmailAlertsDashboard';
 
 export function AdminPage() {
-  const [tab, setTab] = useState<'members' | 'alerts' | 'founder'>('members');
+  const [tab, setTab] = useState<'members' | 'alerts' | 'screenshot' | 'apivoid' | 'founder'>('members');
   return (
     <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6">
       <h1 className="text-2xl font-bold dark:text-white text-slate-900">Admin Panel</h1>
       <div className="mt-5 flex flex-wrap gap-2">
-        {(['members', 'alerts', 'founder'] as const).map((t) => (
+        {(['members', 'alerts', 'screenshot', 'apivoid', 'founder'] as const).map((t) => (
           <button
             key={t}
             onClick={() => setTab(t)}
-            className={`rounded-lg px-3 py-1.5 text-sm font-medium capitalize transition-colors ${
+            className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
               tab === t
                 ? 'bg-primary-600 text-white'
                 : 'dark:text-slate-400 dark:hover:bg-slate-800 text-slate-600 hover:bg-slate-100'
             }`}
           >
-            {t === 'members' ? 'Memberships' : t === 'alerts' ? 'Email Alerts' : 'Founder Profile'}
+            {t === 'members'
+              ? 'Memberships'
+              : t === 'alerts'
+              ? 'Email Alerts'
+              : t === 'screenshot'
+              ? 'Screenshot API'
+              : t === 'apivoid'
+              ? 'APIVoid API'
+              : 'Founder Profile'}
           </button>
         ))}
       </div>
       <div className="mt-6">
         {tab === 'members' && <MembersTab />}
         {tab === 'alerts' && <AlertsTab />}
+        {tab === 'screenshot' && <ScreenshotConfigTab />}
+        {tab === 'apivoid' && <ApiVoidConfigTab />}
         {tab === 'founder' && <FounderTab />}
       </div>
     </div>
@@ -365,6 +377,536 @@ function AdminStatCard({ label, value, icon }: { label: string; value: number; i
 
 function AlertsTab() {
   return <EmailAlertsDashboard adminMode={true} />;
+}
+
+function ScreenshotConfigTab() {
+  const { timeZone } = useApp();
+  const [status, setStatus] = useState<ScreenshotConfigStatusResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [testing, setTesting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [testFeedback, setTestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    setError(null);
+    setLoading(true);
+    try {
+      setStatus(await fetchScreenshotConfigStatus());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load Screenshot API configuration');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const runTest = async () => {
+    setTesting(true);
+    setTestFeedback(null);
+    setError(null);
+    try {
+      const res = await testScreenshotProviderConnection();
+      setStatus(res);
+      if (res.ok) {
+        setTestFeedback({
+          ok: true,
+          text: `${res.provider} API connection succeeded — authenticated screenshot returned cleanly.`,
+        });
+      } else {
+        setTestFeedback({
+          ok: false,
+          text: res.test_error ?? 'Screenshot API test did not succeed.',
+        });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to test Screenshot API connection');
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  if (loading) {
+    return <div className="flex items-center justify-center py-16"><Loader2 className="h-7 w-7 animate-spin text-slate-500" /></div>;
+  }
+
+  const cfg = status?.config ?? null;
+  const stats = status?.capture_stats ?? { total_incidents: 0, captured_count: 0, failed_count: 0, last_30d_captured: 0 };
+  const lastTestState = status?.test_status ?? cfg?.last_test_status ?? (status?.is_configured ? null : 'missing');
+  const isHealthy = status?.is_configured && lastTestState === 'valid';
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="flex items-center gap-2 text-lg font-bold dark:text-white text-slate-900">
+            <Camera className="h-5 w-5 text-primary-500" />
+            Screenshot API Configuration
+          </h2>
+          <p className="mt-1 text-xs dark:text-slate-400 text-slate-500">
+            Server-side automated screenshot capture configuration for confirmed UP (HTTP 200) → DOWN transitions. Secrets remain strictly server-side.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void load()}
+            disabled={loading || testing}
+            className="inline-flex items-center gap-1.5 rounded-lg border dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => void runTest()}
+            disabled={testing}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-4 py-2 text-xs font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+          >
+            {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
+            {testing ? 'Testing Connection...' : 'Test Connection'}
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="flex items-center gap-2 rounded-xl border border-error-500/20 bg-error-500/10 px-4 py-3 text-xs text-error-500">
+          <AlertCircle className="h-4 w-4 shrink-0" /> {error}
+        </div>
+      )}
+
+      {testFeedback && (
+        <div
+          role="status"
+          className={`flex items-start gap-2 rounded-xl border px-4 py-3 text-xs ${
+            testFeedback.ok
+              ? 'border-accent-500/30 bg-accent-500/10 text-accent-700 dark:text-accent-300'
+              : 'border-error-500/30 bg-error-500/10 text-error-600 dark:text-error-400'
+          }`}
+        >
+          {testFeedback.ok ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" /> : <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />}
+          <span>{testFeedback.text}</span>
+        </div>
+      )}
+
+      {(!status?.is_configured || lastTestState === 'invalid' || lastTestState === 'missing') && (
+        <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-5 text-xs space-y-2.5">
+          <div className="flex items-center gap-2 font-semibold text-amber-400">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            {status?.is_configured
+              ? 'Screenshot API key verification failed'
+              : 'Screenshot API key is not configured'}
+          </div>
+          <p className="dark:text-slate-300 text-slate-700">
+            Downtime monitoring continues normally, and incidents without an active screenshot provider or Playwright fallback record an honest <strong>Capture Failed</strong> status rather than a fake screenshot.
+          </p>
+          <div className="rounded-xl border dark:border-slate-800 dark:bg-slate-950/70 border-amber-500/20 bg-white/80 p-3.5 space-y-1.5 dark:text-slate-300 text-slate-700">
+            <div>
+              <strong>1. Provider Website:</strong>{' '}
+              <a href={status?.provider_website ?? 'https://screenshotone.com/'} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-primary-400 hover:underline">
+                {status?.provider_website ?? 'https://screenshotone.com/'} <ExternalLink className="h-3 w-3" />
+              </a>{' '}
+              (Free tier: 100 captures/month)
+            </div>
+            <div>
+              <strong>2. Exact Environment Variable Names:</strong>{' '}
+              <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-amber-300">
+                {status?.env_var_name ?? 'SCREENSHOTONE_ACCESS_KEY'}
+              </code>{' '}
+              (or <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-200">SCREENSHOT_SERVICE_URL</code> + <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-200">SCREENSHOT_API_KEY</code>)
+            </div>
+            <div>
+              <strong>3. Where to Add Secrets:</strong> Supabase Project Dashboard → <em>Edge Functions → Secrets</em> (for background monitor checks), or set <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-200">SCREENSHOTONE_ACCESS_KEY</code> &amp; <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-200">SCREENSHOT_API_KEY</code> in Netlify Env Vars with <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-200">SCREENSHOT_SERVICE_URL=https://domainpulses.netlify.app/.netlify/functions/screenshot</code> in Supabase Secrets.
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
+          <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">Primary Provider</div>
+          <div className="mt-1.5 text-base font-bold dark:text-white text-slate-900">{status?.provider ?? 'ScreenshotOne'}</div>
+          <div className="mt-1 text-xs dark:text-slate-400 text-slate-500">
+            Env var: <code className="font-mono text-primary-400">{status?.env_var_name ?? 'SCREENSHOTONE_ACCESS_KEY'}</code>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
+          <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">Configuration Status</div>
+          <div className="mt-1.5 flex items-center gap-2">
+            {isHealthy ? (
+              <span className="inline-flex items-center gap-1 rounded-md bg-accent-500/15 px-2.5 py-1 text-xs font-semibold text-accent-500">
+                <CheckCircle2 className="h-3.5 w-3.5" /> Configured &amp; Verified
+              </span>
+            ) : status?.is_configured ? (
+              <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-400">
+                <AlertCircle className="h-3.5 w-3.5" /> {lastTestState === 'invalid' ? 'Invalid Key' : 'Configured (Untested)'}
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-md bg-error-500/15 px-2.5 py-1 text-xs font-semibold text-error-400">
+                <AlertCircle className="h-3.5 w-3.5" /> Missing Key
+              </span>
+            )}
+          </div>
+          <div className="mt-1.5 text-[11px] dark:text-slate-400 text-slate-500">
+            Fallback ({status?.fallback_provider ?? 'Playwright'}): {status?.fallback_configured ? 'Configured' : 'Not configured'}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
+          <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">Capture Usage</div>
+          <div className="mt-1.5 text-base font-bold dark:text-white text-slate-900">
+            {stats.captured_count} captured / {stats.failed_count} failed
+          </div>
+          <div className="mt-1 text-[11px] dark:text-slate-400 text-slate-500">
+            Last 30 days: {stats.last_30d_captured} captures
+            {cfg?.usage_summary?.provider_quota_remaining ? ` · Provider remaining: ${cfg.usage_summary.provider_quota_remaining}` : ''}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2 rounded-2xl border dark:border-slate-800 dark:bg-slate-900/50 border-slate-200 bg-white p-5 text-xs">
+        <div>
+          <div className="font-semibold dark:text-slate-300 text-slate-700">Last Successful API Test</div>
+          <div className="mt-1 dark:text-slate-400 text-slate-500">
+            {cfg?.last_success_at ? `${formatTimestamp(cfg.last_success_at, timeZone)} ${timeZone.id}` : 'No successful API test recorded yet'}
+          </div>
+          {cfg?.last_tested_at && (
+            <div className="mt-1 text-[11px] dark:text-slate-500 text-slate-400">
+              Last checked: {formatTimestamp(cfg.last_tested_at, timeZone)}
+            </div>
+          )}
+        </div>
+        <div>
+          <div className="font-semibold dark:text-slate-300 text-slate-700">Last API Error</div>
+          <div className={`mt-1 ${cfg?.last_error ? 'text-error-400' : 'dark:text-slate-400 text-slate-500'}`}>
+            {cfg?.last_error ?? 'None'}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ApiVoidConfigTab() {
+  const { timeZone } = useApp();
+  const [status, setStatus] = useState<ApiVoidConfigStatusResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [testingMode, setTestingMode] = useState<'auth' | 'parked' | null>(null);
+  const [testHost, setTestHost] = useState('example.com');
+  const [error, setError] = useState<string | null>(null);
+  const [testFeedback, setTestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    setError(null);
+    setLoading(true);
+    try {
+      setStatus(await fetchApiVoidConfigStatus());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load APIVoid configuration');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const runAuthTest = async () => {
+    setTestingMode('auth');
+    setTestFeedback(null);
+    setError(null);
+    try {
+      const res = await testApiVoidAuth();
+      setStatus(res);
+      if (res.ok) {
+        const creditsNote = typeof res.available_credits === 'number' ? ` Credits remaining: ${res.available_credits}.` : '';
+        const planNote = res.plan_name ? ` Plan: ${res.plan_name}.` : '';
+        setTestFeedback({
+          ok: true,
+          text: `APIVoid Authentication Valid (HTTP ${res.last_http_status ?? 200}).${planNote}${creditsNote}`,
+        });
+      } else {
+        setTestFeedback({
+          ok: false,
+          text: res.last_error ?? `APIVoid authentication test failed (HTTP ${res.last_http_status ?? '—'}).`,
+        });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to test APIVoid authentication');
+    } finally {
+      setTestingMode(null);
+    }
+  };
+
+  const runParkedTest = async () => {
+    setTestingMode('parked');
+    setTestFeedback(null);
+    setError(null);
+    try {
+      const res = await testApiVoidParkedDomain(testHost.trim() || 'example.com');
+      setStatus(res);
+      if (res.ok) {
+        const parkedNote = res.parked_sample
+          ? ` (${res.parked_sample.host}: parked_domain=${String(res.parked_sample.parked_domain)}, ${res.parked_sample.elapsed_ms ?? '—'}ms)`
+          : '';
+        setTestFeedback({
+          ok: true,
+          text: `Parked Domain API v2 succeeded (HTTP ${res.last_http_status ?? 200})${parkedNote}.`,
+        });
+      } else {
+        setTestFeedback({
+          ok: false,
+          text: res.last_error ?? `Parked Domain API test failed (HTTP ${res.last_http_status ?? '—'}).`,
+        });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to test APIVoid Parked Domain API');
+    } finally {
+      setTestingMode(null);
+    }
+  };
+
+  if (loading) {
+    return <div className="flex items-center justify-center py-16"><Loader2 className="h-7 w-7 animate-spin text-slate-500" /></div>;
+  }
+
+  const cfg = status?.config ?? null;
+  const connState = status?.connection_status ?? cfg?.connection_status ?? (status?.is_configured ? 'untested' : 'missing');
+  const authState = status?.account_auth_status ?? cfg?.account_auth_status ?? (status?.is_configured ? 'unknown' : 'missing');
+  const parkedState = status?.parked_api_status ?? cfg?.parked_api_status ?? (status?.is_configured ? 'unknown' : 'missing');
+  const credits = status?.available_credits ?? cfg?.available_credits ?? null;
+  const planName = status?.plan_name ?? cfg?.plan_name ?? null;
+  const lastSuccessAt = status?.last_success_at ?? cfg?.last_success_at ?? null;
+  const lastTestedAt = status?.last_tested_at ?? cfg?.last_tested_at ?? null;
+  const lastError = status?.last_error ?? cfg?.last_error ?? null;
+  const errDetails = (status?.last_error_details ?? cfg?.last_error_details ?? null) as {
+    outbound_ip?: string | null;
+    last_http_status?: number | null;
+    account_info?: { http_status?: number | null; api_message?: string | null; code?: string | null } | null;
+    parked_domain?: { http_status?: number | null; api_message?: string | null; code?: string | null } | null;
+  } | null;
+  const lastHttpStatus =
+    status?.last_http_status ??
+    errDetails?.last_http_status ??
+    cfg?.quota_summary?.parked_domain_status ??
+    cfg?.quota_summary?.account_info_status ??
+    null;
+
+  const isConnected = status?.is_configured && connState === 'connected';
+  const testing = testingMode !== null;
+  const authLabel = authState === 'valid' ? 'Valid' : authState === 'invalid' ? 'Invalid' : authState === 'missing' ? 'Missing Key' : 'Untested';
+  const parkedLabel =
+    parkedState === 'available'
+      ? 'Available'
+      : parkedState === 'permission_denied'
+      ? 'Permission Denied'
+      : parkedState === 'insufficient_credits'
+      ? 'Insufficient Credits'
+      : parkedState === 'ip_restricted'
+      ? 'IP Restricted'
+      : parkedState === 'error'
+      ? 'Failed'
+      : parkedState === 'missing'
+      ? 'Missing Key'
+      : 'Untested';
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="flex items-center gap-2 text-lg font-bold dark:text-white text-slate-900">
+            <ShieldCheck className="h-5 w-5 text-primary-500" />
+            APIVoid v2 Parked Domain Diagnostics
+          </h2>
+          <p className="mt-1 text-xs dark:text-slate-400 text-slate-500">
+            Verify authentication (<code className="font-mono">POST /v2/account-info</code>, 0 credits) and Parked Domain API (<code className="font-mono">POST /v2/parked-domain</code>) independently. API keys remain strictly server-side.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={testHost}
+            onChange={(e) => setTestHost(e.target.value)}
+            placeholder="example.com"
+            aria-label="Test hostname for APIVoid Parked Domain"
+            className="w-40 rounded-lg border dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-primary-500 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => void load()}
+            disabled={loading || testing}
+            className="inline-flex items-center gap-1.5 rounded-lg border dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => void runAuthTest()}
+            disabled={testing}
+            className="inline-flex items-center gap-1.5 rounded-lg border dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            {testingMode === 'auth' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
+            {testingMode === 'auth' ? 'Testing Auth...' : 'Test Authentication'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void runParkedTest()}
+            disabled={testing}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-4 py-2 text-xs font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+          >
+            {testingMode === 'parked' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
+            {testingMode === 'parked' ? 'Testing Parked API...' : 'Test Parked Domain API'}
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="flex items-center gap-2 rounded-xl border border-error-500/20 bg-error-500/10 px-4 py-3 text-xs text-error-500">
+          <AlertCircle className="h-4 w-4 shrink-0" /> {error}
+        </div>
+      )}
+
+      {testFeedback && (
+        <div
+          role="status"
+          className={`flex items-start gap-2 rounded-xl border px-4 py-3 text-xs ${
+            testFeedback.ok
+              ? 'border-accent-500/30 bg-accent-500/10 text-accent-700 dark:text-accent-300'
+              : 'border-error-500/30 bg-error-500/10 text-error-600 dark:text-error-400'
+          }`}
+        >
+          {testFeedback.ok ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" /> : <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />}
+          <span>{testFeedback.text}</span>
+        </div>
+      )}
+
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
+          <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">APIVoid Configuration</div>
+          <div className="mt-1.5">
+            {isConnected ? (
+              <span className="inline-flex items-center gap-1 rounded-md bg-accent-500/15 px-2.5 py-1 text-xs font-semibold text-accent-500">
+                <CheckCircle2 className="h-3.5 w-3.5" /> Connected
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-md bg-error-500/15 px-2.5 py-1 text-xs font-semibold text-error-400">
+                <AlertCircle className="h-3.5 w-3.5" /> {status?.is_configured ? (connState === 'failed' ? 'Failed' : 'Untested') : 'Not Configured'}
+              </span>
+            )}
+          </div>
+          <div className="mt-1.5 text-[11px] dark:text-slate-400 text-slate-500">
+            Secret: <code className="font-mono text-primary-400">{status?.env_var_name ?? 'APIVOID_API_KEY'}</code>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
+          <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">Authentication Status</div>
+          <div className="mt-1.5">
+            <span
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold ${
+                authState === 'valid'
+                  ? 'bg-accent-500/15 text-accent-500'
+                  : authState === 'invalid' || authState === 'missing'
+                  ? 'bg-error-500/15 text-error-400'
+                  : 'bg-amber-500/15 text-amber-400'
+              }`}
+            >
+              {authState === 'valid' ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertCircle className="h-3.5 w-3.5" />}
+              {authLabel}
+            </span>
+          </div>
+          <div className="mt-1.5 text-[11px] dark:text-slate-400 text-slate-500">
+            {planName ? `Plan: ${planName}` : 'Via /v2/account-info'}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
+          <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">Parked Domain Permission</div>
+          <div className="mt-1.5">
+            <span
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold ${
+                parkedState === 'available'
+                  ? 'bg-accent-500/15 text-accent-500'
+                  : parkedState === 'unknown'
+                  ? 'bg-amber-500/15 text-amber-400'
+                  : 'bg-error-500/15 text-error-400'
+              }`}
+            >
+              {parkedState === 'available' ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertCircle className="h-3.5 w-3.5" />}
+              {parkedLabel}
+            </span>
+          </div>
+          <div className="mt-1.5 text-[11px] dark:text-slate-400 text-slate-500">
+            POST /v2/parked-domain
+          </div>
+        </div>
+
+        <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
+          <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">Account Credits</div>
+          <div className="mt-1.5 text-base font-bold dark:text-white text-slate-900">
+            {credits !== null ? credits.toLocaleString() : '—'}
+          </div>
+          <div className="mt-1 text-[11px] dark:text-slate-400 text-slate-500">
+            {typeof (status?.credits_used ?? cfg?.credits_used) === 'number'
+              ? `Used: ${(status?.credits_used ?? cfg?.credits_used)?.toLocaleString()}`
+              : 'Returned on live API call'}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
+          <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">Last API Response Code</div>
+          <div className="mt-1.5 text-base font-bold dark:text-white text-slate-900">
+            {lastHttpStatus !== null ? `HTTP ${lastHttpStatus}` : '—'}
+          </div>
+          <div className="mt-1 text-[11px] dark:text-slate-400 text-slate-500">
+            {lastHttpStatus === 200 ? 'OK' : lastHttpStatus === 403 ? 'Forbidden' : lastHttpStatus === 401 ? 'Unauthorized' : lastHttpStatus === 429 ? 'Rate Limited' : 'Latest diagnostic'}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2 rounded-2xl border dark:border-slate-800 dark:bg-slate-900/50 border-slate-200 bg-white p-5 text-xs">
+        <div>
+          <div className="font-semibold dark:text-slate-300 text-slate-700">Last Successful Check</div>
+          <div className="mt-1 dark:text-slate-400 text-slate-500">
+            {lastSuccessAt ? `${formatTimestamp(lastSuccessAt, timeZone)} ${timeZone.id}` : 'No successful APIVoid check recorded yet'}
+          </div>
+          {lastTestedAt && (
+            <div className="mt-1 text-[11px] dark:text-slate-500 text-slate-400">
+              Last tested: {formatTimestamp(lastTestedAt, timeZone)}
+            </div>
+          )}
+        </div>
+        <div>
+          <div className="font-semibold dark:text-slate-300 text-slate-700">Last Failure Reason</div>
+          <div className={`mt-1 ${lastError ? 'text-error-400' : 'dark:text-slate-400 text-slate-500'}`}>
+            {lastError ?? 'None'}
+          </div>
+          {errDetails?.outbound_ip && (
+            <div className="mt-1 text-[11px] dark:text-slate-400 text-slate-500">
+              Edge Function Outbound IP: <code className="font-mono">{errDetails.outbound_ip}</code>
+            </div>
+          )}
+          {(errDetails?.parked_domain?.api_message || errDetails?.account_info?.api_message) && (
+            <div className="mt-1 text-[11px] dark:text-slate-400 text-slate-500">
+              API Response: {errDetails?.parked_domain?.api_message ?? errDetails?.account_info?.api_message} (HTTP {errDetails?.parked_domain?.http_status ?? errDetails?.account_info?.http_status ?? '—'})
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/40 border-slate-200 bg-slate-50 p-4 text-xs dark:text-slate-300 text-slate-700 space-y-1.5">
+        <div className="font-semibold dark:text-white text-slate-900">Server-Side Secret Configuration</div>
+        <div>
+          Configure <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-amber-300">APIVOID_API_KEY</code> in Supabase Project Settings → <em>Edge Functions → Secrets</em> (used by <code className="font-mono">domain-lookup</code> &amp; <code className="font-mono">admin-apivoid-config</code>).
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function FounderTab() {

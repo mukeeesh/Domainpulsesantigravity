@@ -8,13 +8,14 @@ import {
   fetchEmailAlerts,
   fetchMonitoringIncidents,
   fetchIncidentEvents,
+  fetchDomainTransitions,
   getIncidentScreenshotSignedUrl,
   getAlertSettings,
   saveAlertSettings,
   sendTestAlertEmail,
   retryEmailAlert,
 } from '@/lib/api';
-import type { EmailAlert, EmailDeliveryStatus, MonitoringIncident, IncidentEvent } from '@/lib/supabase';
+import type { DomainStatusTransition, EmailAlert, EmailDeliveryStatus, MonitoringIncident, IncidentEvent } from '@/lib/supabase';
 import { useApp } from '@/lib/theme';
 import { formatDuration, formatTimestamp } from '@/lib/format';
 
@@ -39,13 +40,19 @@ const ALERT_TYPE_LABELS: Record<string, string> = {
 
 const DELIVERY_LABELS: Record<EmailDeliveryStatus, string> = {
   queued: 'Queued',
-  accepted: 'Accepted',
+  accepted: 'Accepted by Provider',
   delivered: 'Delivered',
   bounced: 'Bounced',
   failed: 'Failed',
   not_configured: 'Not configured',
   disabled: 'Disabled',
   pending: 'Queued',
+};
+
+const SCREENSHOT_PROVIDER_LABELS: Record<string, string> = {
+  screenshotone: 'ScreenshotOne API',
+  playwright: 'Playwright Fallback',
+  none: 'Not configured',
 };
 
 function matchesDateFilter(iso: string, dateFilter: DateFilter): boolean {
@@ -139,6 +146,7 @@ export function EmailAlertsDashboard({
   const [alerts, setAlerts] = useState<EmailAlert[]>([]);
   const [incidents, setIncidents] = useState<MonitoringIncident[]>([]);
   const [events, setEvents] = useState<IncidentEvent[]>([]);
+  const [transitions, setTransitions] = useState<DomainStatusTransition[]>([]);
   const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -150,11 +158,12 @@ export function EmailAlertsDashboard({
     setLoading(true);
     setError(null);
     try {
-      const [settings, alertRows, incRows, eventRows] = await Promise.all([
+      const [settings, alertRows, incRows, eventRows, transitionRows] = await Promise.all([
         getAlertSettings(),
         fetchEmailAlerts(adminMode),
         fetchMonitoringIncidents(adminMode),
         fetchIncidentEvents(undefined, adminMode),
+        fetchDomainTransitions(adminMode),
       ]);
 
       setAlertsEnabled(settings.enabled);
@@ -163,6 +172,7 @@ export function EmailAlertsDashboard({
       setAlerts(alertRows);
       setIncidents(incRows);
       setEvents(eventRows);
+      setTransitions(transitionRows);
 
       if (initialIncidentRef) {
         const match = incRows.find((i) => i.incident_ref === initialIncidentRef);
@@ -356,12 +366,12 @@ export function EmailAlertsDashboard({
         <table className="w-full text-left text-sm">
           <thead className="dark:bg-slate-900 bg-slate-50 text-xs font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">
             <tr>
-              <th className="px-4 py-3">Subject</th>
-              <th className="px-4 py-3">Domain</th>
-              <th className="px-4 py-3">Type</th>
-              <th className="px-4 py-3">Recipient</th>
-              <th className="px-4 py-3">Delivery</th>
-              <th className="px-4 py-3">Sent At</th>
+              <th className="px-4 py-3">Recipient &amp; Subject</th>
+              <th className="px-4 py-3">Domain &amp; Incident</th>
+              <th className="px-4 py-3">Notification Type</th>
+              <th className="px-4 py-3">Queued At</th>
+              <th className="px-4 py-3">Provider Response</th>
+              <th className="px-4 py-3">Delivery Status</th>
               <th className="px-4 py-3 text-right">Actions</th>
             </tr>
           </thead>
@@ -372,37 +382,49 @@ export function EmailAlertsDashboard({
               const subject = a.subject || `${typeLabel}${a.domain_name ? ` — ${a.domain_name}` : ''}`;
               const canRetry = dStatus === 'failed' || dStatus === 'bounced' || dStatus === 'not_configured';
               const canSync = dStatus === 'accepted' && Boolean(a.provider_message_id);
+              const providerResponse = a.provider_message_id
+                ? `Resend ID: ${a.provider_message_id.slice(0, 14)}…`
+                : a.error
+                ? a.error
+                : dStatus === 'disabled'
+                ? 'Skipped (notifications disabled)'
+                : 'Awaiting provider';
               return (
                 <tr key={a.id} className="dark:bg-slate-900/50 bg-white">
-                  <td className="px-4 py-3 text-xs font-medium dark:text-white text-slate-900 max-w-xs">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate" title={subject}>{subject}</span>
-                      {a.incident_ref && (
-                        <button
-                          type="button"
-                          onClick={() => openIncidentByRef(a.incident_ref, a.incident_id)}
-                          className="shrink-0 font-mono text-[11px] text-primary-400 hover:underline"
-                        >
-                          {a.incident_ref}
-                        </button>
-                      )}
-                    </div>
-                    {a.error && (
-                      <div className="mt-0.5 truncate text-[11px] text-error-400" title={a.error}>{a.error}</div>
+                  <td className="px-4 py-3 text-xs max-w-xs">
+                    <div className="font-medium dark:text-white text-slate-900 truncate">{a.recipient ?? '—'}</div>
+                    <div className="mt-0.5 truncate text-[11px] dark:text-slate-400 text-slate-500" title={subject}>{subject}</div>
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    <div className="font-mono dark:text-slate-200 text-slate-800">{a.domain_name ?? '—'}</div>
+                    {a.incident_ref && (
+                      <button
+                        type="button"
+                        onClick={() => openIncidentByRef(a.incident_ref, a.incident_id)}
+                        className="mt-0.5 font-mono text-[11px] text-primary-400 hover:underline"
+                      >
+                        {a.incident_ref}
+                      </button>
                     )}
                   </td>
-                  <td className="px-4 py-3 font-mono text-xs dark:text-slate-300 text-slate-700">{a.domain_name ?? '—'}</td>
                   <td className="px-4 py-3">
                     <span className="inline-flex rounded-md dark:bg-slate-800 bg-slate-100 px-2 py-0.5 text-[11px] font-medium dark:text-slate-300 text-slate-700">
                       {typeLabel}
                     </span>
                   </td>
-                  <td className="px-4 py-3 text-xs dark:text-slate-400 text-slate-600">{a.recipient ?? '—'}</td>
-                  <td className="px-4 py-3 text-xs">
-                    <DeliveryBadge status={dStatus} title={a.error ?? (a.provider_message_id ? `Provider ID: ${a.provider_message_id}` : undefined)} />
-                  </td>
                   <td className="px-4 py-3 text-xs dark:text-slate-400 text-slate-500 whitespace-nowrap">
                     {formatTimestamp(a.created_at, timeZone)} {timeZone.id}
+                  </td>
+                  <td className="px-4 py-3 text-xs max-w-[220px]">
+                    <div
+                      className={`truncate ${a.error ? 'text-error-400' : 'dark:text-slate-400 text-slate-500'}`}
+                      title={a.error ?? a.provider_message_id ?? undefined}
+                    >
+                      {providerResponse}
+                    </div>
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    <DeliveryBadge status={dStatus} title={a.error ?? (a.provider_message_id ? `Provider ID: ${a.provider_message_id}` : undefined)} />
                   </td>
                   <td className="px-4 py-3 text-right text-xs whitespace-nowrap">
                     {canRetry && (
@@ -448,11 +470,13 @@ export function EmailAlertsDashboard({
           <thead className="dark:bg-slate-900 bg-slate-50 text-xs font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">
             <tr>
               <th className="px-4 py-3">Domain &amp; Ref</th>
-              <th className="px-4 py-3">Status</th>
+              <th className="px-4 py-3">Transition</th>
+              <th className="px-4 py-3">Prev HTTP</th>
+              <th className="px-4 py-3">Failure Response</th>
               <th className="px-4 py-3">Started</th>
               <th className="px-4 py-3">Downtime</th>
-              <th className="px-4 py-3">Email Alert</th>
-              <th className="px-4 py-3">Screenshot</th>
+              <th className="px-4 py-3">Screenshot Status</th>
+              <th className="px-4 py-3">Email Status</th>
               <th className="px-4 py-3 text-right">Details</th>
             </tr>
           </thead>
@@ -463,26 +487,42 @@ export function EmailAlertsDashboard({
                 ? getEffectiveDeliveryStatus(downAlert)
                 : inc.downtime_email_sent
                 ? 'accepted'
-                : 'pending';
+                : 'queued';
               const elapsedSec = inc.duration_seconds ?? Math.max(1, Math.round((Date.now() - new Date(inc.detected_at).getTime()) / 1000));
+              const prevStatus = inc.previous_status ?? 'UP';
+              const currStatus = inc.status === 'OPEN' ? (inc.new_status ?? 'DOWN') : 'RECOVERED';
+              const failureText = inc.http_status !== null
+                ? `HTTP ${inc.http_status}${inc.failure_reason ? ` — ${inc.failure_reason}` : ''}`
+                : inc.failure_reason ?? 'Connection failure';
               return (
                 <tr key={inc.id} className="dark:bg-slate-900/50 bg-white">
                   <td className="px-4 py-3 text-xs">
                     <div className="font-semibold dark:text-white text-slate-900">{inc.domain_name}</div>
                     <div className="font-mono text-[11px] text-primary-400">{inc.incident_ref}</div>
                   </td>
-                  <td className="px-4 py-3 text-xs">
+                  <td className="px-4 py-3 text-xs whitespace-nowrap">
+                    <span className="dark:text-slate-400 text-slate-500">{prevStatus}</span>
+                    <span className="mx-1 text-slate-500">→</span>
                     <span className={`inline-flex rounded px-2 py-0.5 text-[11px] font-bold ${
                       inc.status === 'OPEN' ? 'bg-error-500/15 text-error-400' : 'bg-accent-500/15 text-accent-400'
                     }`}>
-                      {inc.status === 'OPEN' ? 'OFFLINE (OPEN)' : 'RESOLVED'}
+                      {currStatus}
                     </span>
+                  </td>
+                  <td className="px-4 py-3 font-mono text-xs dark:text-slate-300 text-slate-700 whitespace-nowrap">
+                    {inc.previous_http_status !== null && inc.previous_http_status !== undefined ? `HTTP ${inc.previous_http_status}` : '—'}
+                  </td>
+                  <td className="px-4 py-3 text-xs max-w-[200px]">
+                    <div className="truncate text-error-400" title={failureText}>{failureText}</div>
                   </td>
                   <td className="px-4 py-3 text-xs dark:text-slate-400 text-slate-500 whitespace-nowrap">
                     {formatTimestamp(inc.detected_at, timeZone)}
                   </td>
                   <td className="px-4 py-3 text-xs font-mono dark:text-slate-300 text-slate-700 whitespace-nowrap">
                     {formatDuration(elapsedSec)}
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    <ScreenshotStatusBadge status={inc.screenshot_status} error={inc.screenshot_error} />
                   </td>
                   <td className="px-4 py-3 text-xs">
                     <div className="flex items-center gap-1.5">
@@ -499,16 +539,13 @@ export function EmailAlertsDashboard({
                       )}
                     </div>
                   </td>
-                  <td className="px-4 py-3 text-xs">
-                    <ScreenshotStatusBadge status={inc.screenshot_status} error={inc.screenshot_error} />
-                  </td>
                   <td className="px-4 py-3 text-right text-xs">
                     <button
                       type="button"
                       onClick={() => setSelectedIncident(inc)}
                       className="inline-flex items-center gap-1 rounded-lg border dark:border-slate-700 border-slate-300 px-2.5 py-1 text-xs font-medium dark:text-slate-200 text-slate-700 hover:bg-slate-800/40"
                     >
-                      <Eye className="h-3.5 w-3.5" /> View Details
+                      <Eye className="h-3.5 w-3.5" /> Details
                     </button>
                   </td>
                 </tr>
@@ -539,7 +576,10 @@ export function EmailAlertsDashboard({
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] dark:text-slate-400 text-slate-500">
                     <ScreenshotStatusBadge status={inc.screenshot_status} error={inc.screenshot_error} />
-                    {inc.screenshot_captured_at && <span>{formatTimestamp(inc.screenshot_captured_at, timeZone)}</span>}
+                    <span>{SCREENSHOT_PROVIDER_LABELS[inc.screenshot_provider ?? 'none'] ?? inc.screenshot_provider ?? 'Not configured'}</span>
+                    {(inc.screenshot_completed_at || inc.screenshot_captured_at) && (
+                      <span>· {formatTimestamp(inc.screenshot_completed_at ?? inc.screenshot_captured_at, timeZone)}</span>
+                    )}
                   </div>
                 </div>
                 <button
@@ -621,35 +661,70 @@ export function EmailAlertsDashboard({
   );
 
   const renderEventsSection = (rows: IncidentEvent[]) => (
-    rows.length === 0 ? (
-      <EmptyBox text="No monitoring incident lifecycle events match your filters." />
-    ) : (
-      <div className="divide-y dark:divide-slate-800 divide-slate-200 overflow-hidden rounded-2xl border dark:border-slate-800 dark:bg-slate-900/50 border-slate-200 bg-white">
-        {rows.map((ev) => (
-          <div key={ev.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="rounded bg-slate-800/80 px-2 py-0.5 font-mono text-[10px] text-slate-200">
-                {ev.event_type}
-              </span>
-              <span className="font-mono font-semibold dark:text-primary-400 text-primary-600">{ev.domain_name}</span>
-              <span className="dark:text-slate-200 text-slate-700 truncate">{ev.title}</span>
-              {ev.incident_ref && (
-                <button
-                  type="button"
-                  onClick={() => openIncidentByRef(ev.incident_ref, ev.incident_id)}
-                  className="font-mono text-primary-400 hover:underline shrink-0"
-                >
-                  {ev.incident_ref}
-                </button>
-              )}
-            </div>
-            <span className="dark:text-slate-500 text-slate-400 whitespace-nowrap">
-              {formatTimestamp(ev.created_at, timeZone)} {timeZone.id}
-            </span>
+    <div className="space-y-4">
+      {transitions.length > 0 && (
+        <div className="overflow-x-auto rounded-2xl border dark:border-slate-800 border-slate-200">
+          <div className="border-b dark:border-slate-800 dark:bg-slate-900 border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">
+            Status Transitions ({transitions.length})
           </div>
-        ))}
-      </div>
-    )
+          <div className="divide-y dark:divide-slate-800 divide-slate-200 dark:bg-slate-900/40 bg-white">
+            {transitions.slice(0, 15).map((tr) => (
+              <div key={tr.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono font-semibold dark:text-white text-slate-900">{tr.domain_name}</span>
+                  <span className="dark:text-slate-400 text-slate-500">
+                    {tr.previous_status} ({tr.previous_http_status !== null ? `HTTP ${tr.previous_http_status}` : '—'}) →
+                  </span>
+                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                    tr.new_status === 'DOWN' ? 'bg-error-500/15 text-error-400' : 'bg-accent-500/15 text-accent-400'
+                  }`}>
+                    {tr.new_status} ({tr.new_http_status !== null ? `HTTP ${tr.new_http_status}` : 'Error'})
+                  </span>
+                  {tr.incident_ref && (
+                    <button type="button" onClick={() => openIncidentByRef(tr.incident_ref, tr.incident_id)} className="font-mono text-primary-400 hover:underline">
+                      {tr.incident_ref}
+                    </button>
+                  )}
+                  {tr.failure_reason && <span className="text-error-400 truncate max-w-xs">{tr.failure_reason}</span>}
+                </div>
+                <span className="dark:text-slate-500 text-slate-400 whitespace-nowrap">
+                  {formatTimestamp(tr.transitioned_at, timeZone)} {timeZone.id}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {rows.length === 0 ? (
+        <EmptyBox text="No monitoring incident lifecycle events match your filters." />
+      ) : (
+        <div className="divide-y dark:divide-slate-800 divide-slate-200 overflow-hidden rounded-2xl border dark:border-slate-800 dark:bg-slate-900/50 border-slate-200 bg-white">
+          {rows.map((ev) => (
+            <div key={ev.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="rounded bg-slate-800/80 px-2 py-0.5 font-mono text-[10px] text-slate-200">
+                  {ev.event_type}
+                </span>
+                <span className="font-mono font-semibold dark:text-primary-400 text-primary-600">{ev.domain_name}</span>
+                <span className="dark:text-slate-200 text-slate-700 truncate">{ev.title}</span>
+                {ev.incident_ref && (
+                  <button
+                    type="button"
+                    onClick={() => openIncidentByRef(ev.incident_ref, ev.incident_id)}
+                    className="font-mono text-primary-400 hover:underline shrink-0"
+                  >
+                    {ev.incident_ref}
+                  </button>
+                )}
+              </div>
+              <span className="dark:text-slate-500 text-slate-400 whitespace-nowrap">
+                {formatTimestamp(ev.created_at, timeZone)} {timeZone.id}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   );
 
   return (
@@ -1042,27 +1117,34 @@ function ScreenshotStatusBadge({ status, error }: { status: MonitoringIncident['
   if (status === 'captured') {
     return (
       <span className="inline-flex items-center gap-1 rounded-md bg-accent-500/15 px-2 py-0.5 text-[11px] font-semibold text-accent-500">
-        <Camera className="h-3 w-3" /> Captured
+        <Camera className="h-3 w-3" /> Screenshot Captured
       </span>
     );
   }
   if (status === 'error_page_captured') {
     return (
       <span className="inline-flex items-center gap-1 rounded-md bg-primary-500/15 px-2 py-0.5 text-[11px] font-semibold text-primary-400">
-        <Camera className="h-3 w-3" /> Error Page Captured
+        <Camera className="h-3 w-3" /> Browser Error Captured
+      </span>
+    );
+  }
+  if (status === 'retry_scheduled') {
+    return (
+      <span title={error ?? undefined} className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-400">
+        <RotateCw className="h-3 w-3" /> Retry Scheduled
       </span>
     );
   }
   if (status === 'pending') {
     return (
       <span className="inline-flex items-center gap-1 rounded-md bg-slate-500/15 px-2 py-0.5 text-[11px] font-semibold text-slate-400">
-        <Clock className="h-3 w-3" /> Pending
+        <Clock className="h-3 w-3" /> Capture Pending
       </span>
     );
   }
   return (
-    <span title={error ?? undefined} className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-400">
-      <AlertCircle className="h-3 w-3" /> {status === 'unavailable' ? 'Unavailable' : 'Capture Failed'}
+    <span title={error ?? undefined} className="inline-flex items-center gap-1 rounded-md bg-error-500/15 px-2 py-0.5 text-[11px] font-semibold text-error-400">
+      <AlertCircle className="h-3 w-3" /> Capture Failed
     </span>
   );
 }
@@ -1136,12 +1218,15 @@ function IncidentDetailModal({
 
         <div className="p-6 space-y-5 text-xs">
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            <DiagTile label="Transition" value={`${incident.previous_status ?? 'UP'} (${incident.previous_http_status ?? '—'}) → ${incident.status === 'OPEN' ? (incident.new_status ?? 'DOWN') : 'RECOVERED'}`} />
             <DiagTile label="Detected At" value={`${formatTimestamp(incident.detected_at, timeZone)} ${timeZone.id}`} />
-            <DiagTile label="Last Success" value={incident.last_success_at ? formatTimestamp(incident.last_success_at, timeZone) : 'Never recorded'} />
+            <DiagTile label="Last HTTP 200 Check" value={incident.last_success_at ? formatTimestamp(incident.last_success_at, timeZone) : 'Never recorded'} />
+            <DiagTile label="Failure Response" value={incident.http_status !== null ? `HTTP ${incident.http_status}` : 'Unavailable'} />
+            <DiagTile label="DNS / TLS" value={`${incident.dns_status ?? 'Unavailable'} · ${incident.tls_status ?? 'Unavailable'}`} />
             <DiagTile label="Duration" value={incident.duration_seconds !== null ? formatDuration(incident.duration_seconds) : 'Ongoing'} />
-            <DiagTile label="HTTP Status" value={incident.http_status !== null ? `HTTP ${incident.http_status}` : 'Unavailable'} />
-            <DiagTile label="DNS Status" value={incident.dns_status ?? 'Unavailable'} />
-            <DiagTile label="TLS Status" value={incident.tls_status ?? 'Unavailable'} />
+            <DiagTile label="Screenshot Provider" value={SCREENSHOT_PROVIDER_LABELS[incident.screenshot_provider ?? 'none'] ?? incident.screenshot_provider ?? 'Not configured'} />
+            <DiagTile label="Screenshot Requested" value={incident.screenshot_requested_at ? formatTimestamp(incident.screenshot_requested_at, timeZone) : '—'} />
+            <DiagTile label="Screenshot Completed" value={(incident.screenshot_completed_at || incident.screenshot_captured_at) ? formatTimestamp(incident.screenshot_completed_at ?? incident.screenshot_captured_at, timeZone) : '—'} />
           </div>
 
           {incident.failure_reason && (

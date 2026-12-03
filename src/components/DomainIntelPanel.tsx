@@ -278,31 +278,69 @@ function DataRow({ icon, label, value }: { icon: React.ReactNode; label: string;
 function WhoisTab({ data, tz, intel }: { data: DomainIntel['whois']; tz: TimeZoneOption; intel: DomainIntel | null }) {
   if (!data) return <EmptyTab text="No WHOIS data available." />;
   const parked = intel?.parked_check;
+  const sourceBadge = parked
+    ? parked.source === 'apivoid' && parked.cached
+      ? `Cached APIVoid · ${formatTimestampShort(parked.cached_at ?? parked.checked_at, tz)}`
+      : parked.source === 'apivoid'
+      ? 'APIVoid Verified'
+      : 'Built-in Fallback'
+    : null;
+
   return (
     <div className="divide-y divide-slate-800/50">
       {parked && (
         <div className="pb-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm text-slate-400">
               <ShieldOff className="h-3.5 w-3.5" />
               <span>Parked Check</span>
             </div>
-            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-xs text-slate-400">
-              {parked.source === 'apivoid' ? 'APIVoid' : 'Built-in engine'}
-            </span>
+            {sourceBadge && (
+              <span
+                className={`rounded px-1.5 py-0.5 text-xs ${
+                  parked.source === 'apivoid' && !parked.cached
+                    ? 'bg-accent-500/15 text-accent-400'
+                    : parked.cached
+                    ? 'bg-amber-500/15 text-amber-300'
+                    : 'bg-slate-800 text-slate-400'
+                }`}
+              >
+                {sourceBadge}
+              </span>
+            )}
           </div>
-          <div className="mt-2 flex flex-wrap gap-2 text-xs">
-            <span className={parked.is_parked === true ? 'text-warning-400' : parked.is_parked === false ? 'text-accent-400' : 'text-slate-500'}>
-              Parked: {parked.is_parked === null ? 'unknown' : parked.is_parked ? 'Yes' : 'No'}
-            </span>
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+            {parked.is_parked === true ? (
+              <span className="font-medium text-warning-400">Parked: Yes</span>
+            ) : parked.is_parked === false ? (
+              <span className="font-medium text-accent-400">Parked: No</span>
+            ) : (
+              <span className="font-medium text-amber-400">Parked Domain Check Unavailable</span>
+            )}
             {parked.is_inactive !== null && (
-              <span className={parked.is_inactive ? 'text-warning-400' : 'text-slate-500'}>Inactive: {parked.is_inactive ? 'Yes' : 'No'}</span>
+              <span className={parked.is_inactive ? 'text-warning-400' : 'text-slate-500'}>
+                Inactive: {parked.is_inactive ? 'Yes' : 'No'}
+              </span>
             )}
-            {parked.is_for_sale !== null && (
-              <span className={parked.is_for_sale ? 'text-warning-400' : 'text-slate-500'}>For sale: {parked.is_for_sale ? 'Yes' : 'No'}</span>
+            {parked.is_for_sale === true && (
+              <span className="text-warning-400">For sale: Yes</span>
+            )}
+            {typeof parked.elapsed_ms === 'number' && (
+              <span className="text-slate-500">{parked.elapsed_ms}ms</span>
             )}
           </div>
+          {typeof parked.a_records_found === 'boolean' && (
+            <div className="mt-1.5 flex flex-wrap gap-2 text-[11px] text-slate-400">
+              <span>A: {parked.a_records_found ? 'Found' : 'None'}</span>
+              <span>NS: {parked.ns_records_found ? 'Found' : 'None'}</span>
+              <span>MX: {parked.mx_records_found ? 'Found' : 'None'}</span>
+              <span>TXT: {parked.txt_records_found ? 'Found' : 'None'}</span>
+            </div>
+          )}
           {parked.reason && <p className="mt-1.5 text-xs text-slate-400">Evidence: {parked.reason}</p>}
+          {parked.fallback_used && parked.fallback_note && !parked.reason && (
+            <p className="mt-1.5 text-xs text-slate-400">Built-in Fallback: {parked.fallback_note}</p>
+          )}
           {parked.dns && (parked.dns.A.length + parked.dns.NS.length + parked.dns.MX.length + parked.dns.TXT.length > 0) && (
             <div className="mt-2 space-y-1">
               {(['A', 'NS', 'MX', 'TXT'] as const).map((type) => {
@@ -317,7 +355,13 @@ function WhoisTab({ data, tz, intel }: { data: DomainIntel['whois']; tz: TimeZon
               })}
             </div>
           )}
-          {parked.error && <p className="mt-1.5 text-xs text-warning-400">{parked.error} — built-in engine used</p>}
+          {parked.error && (
+            <p className="mt-1.5 text-xs text-warning-400">
+              {parked.cached
+                ? `Cached APIVoid result preserved (latest refresh failed: ${parked.error})`
+                : `${parked.error} — built-in fallback used`}
+            </p>
+          )}
         </div>
       )}
       <DataRow icon={<Building2 className="h-3.5 w-3.5" />} label="Registrar" value={data.registrar} />
@@ -629,13 +673,20 @@ function ReputationTab({ intel, domain, tz }: { intel: DomainIntel; domain: Doma
                   <span className="font-medium text-slate-200">{src.name}</span>
                   <span className="ml-2 text-slate-500">{src.role}</span>
                 </div>
-                <span className={
-                  src.status === 'ok' ? 'text-accent-400'
-                  : src.status === 'error' ? 'text-error-400'
-                  : 'text-slate-400'
-                }>
-                  {src.detail ?? src.status}
-                </span>
+                <div className="flex flex-wrap items-center gap-2 text-right">
+                  <span className={
+                    src.status === 'ok' ? 'text-accent-400'
+                    : src.status === 'error' ? 'text-error-400'
+                    : 'text-slate-400'
+                  }>
+                    {src.detail ?? src.status}
+                  </span>
+                  {src.checked_at && (
+                    <span className="text-[11px] text-slate-500">
+                      {formatTimestampShort(src.checked_at, tz)}
+                    </span>
+                  )}
+                </div>
               </div>
             ))}
           </div>

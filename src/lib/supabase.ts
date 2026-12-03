@@ -95,6 +95,24 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
 });
 
 export type DomainStatus = 'up' | 'down' | 'unknown';
+export type DomainHealthStatus = 'HEALTHY' | 'RESTRICTED' | 'DEGRADED' | 'ERROR' | 'UNKNOWN';
+export type DomainTransportStatus =
+  | 'REACHABLE'
+  | 'REACHABLE_REDIRECTED'
+  | 'REACHABLE_BAD_REQUEST'
+  | 'REACHABLE_AUTH_REQUIRED'
+  | 'REACHABLE_RESTRICTED'
+  | 'REACHABLE_NOT_FOUND'
+  | 'REACHABLE_METHOD_NOT_ALLOWED'
+  | 'REACHABLE_RATE_LIMITED'
+  | 'REACHABLE_CLIENT_ERROR'
+  | 'SERVER_ERROR'
+  | 'DNS_FAILURE'
+  | 'DNS_ERROR'
+  | 'CONNECTION_FAILURE'
+  | 'TIMEOUT'
+  | 'TLS_ERROR'
+  | 'UNKNOWN';
 
 export interface Domain {
   id: string;
@@ -105,6 +123,9 @@ export interface Domain {
   enabled: boolean;
   check_interval_seconds: number;
   last_status: DomainStatus | null;
+  transport_status?: DomainTransportStatus;
+  health_status?: DomainHealthStatus;
+  first_monitored_at?: string | null;
   last_response_time_ms: number | null;
   last_status_code: number | null;
   last_checked_at: string | null;
@@ -126,6 +147,11 @@ export interface Check {
   id: string;
   domain_id: string;
   status: DomainStatus;
+  transport_status?: DomainTransportStatus | null;
+  health_status?: DomainHealthStatus | null;
+  previous_status?: string | null;
+  new_status?: string | null;
+  initial_status_code?: number | null;
   status_code: number | null;
   response_time_ms: number | null;
   error: string | null;
@@ -404,6 +430,9 @@ export interface MonitoringIncident {
   domain_id: string | null;
   domain_name: string;
   status: 'OPEN' | 'RESOLVED';
+  previous_status?: string | null;
+  new_status?: string | null;
+  previous_http_status?: number | null;
   detected_at: string;
   last_success_at: string | null;
   recovered_at: string | null;
@@ -416,7 +445,10 @@ export interface MonitoringIncident {
   recovery_http_status: number | null;
   recovery_response_time_ms: number | null;
   screenshot_path: string | null;
-  screenshot_status: 'pending' | 'captured' | 'error_page_captured' | 'failed' | 'unavailable';
+  screenshot_provider?: string | null;
+  screenshot_requested_at?: string | null;
+  screenshot_completed_at?: string | null;
+  screenshot_status: 'pending' | 'retry_scheduled' | 'captured' | 'error_page_captured' | 'failed' | 'unavailable';
   screenshot_captured_at: string | null;
   screenshot_error: string | null;
   last_good_screenshot_path: string | null;
@@ -424,6 +456,79 @@ export interface MonitoringIncident {
   downtime_email_sent: boolean;
   recovery_email_sent: boolean;
   created_at: string;
+  updated_at: string;
+}
+
+export interface DomainStatusTransition {
+  id: string;
+  user_id: string;
+  domain_id: string | null;
+  domain_name: string;
+  incident_id: string | null;
+  incident_ref: string | null;
+  previous_status: string;
+  new_status: string;
+  previous_http_status: number | null;
+  new_http_status: number | null;
+  failure_reason: string | null;
+  transitioned_at: string;
+}
+
+export interface ApiVoidProviderConfig {
+  id: number;
+  provider: string;
+  env_var_name: string;
+  is_configured: boolean;
+  connection_status: 'connected' | 'failed' | 'untested' | 'missing';
+  account_auth_status: 'valid' | 'invalid' | 'unknown' | 'missing';
+  parked_api_status: 'available' | 'permission_denied' | 'insufficient_credits' | 'ip_restricted' | 'error' | 'unknown' | 'missing';
+  plan_name: string | null;
+  available_credits: number | null;
+  credits_used: number | null;
+  quota_summary: {
+    raw?: string | null;
+    available?: number | null;
+    call_usage?: number | null;
+    reset?: string | null;
+    overage_allowed?: boolean | null;
+    overage_limit?: number | null;
+    account_info_status?: number | null;
+    parked_domain_status?: number | null;
+  } | null;
+  last_tested_at: string | null;
+  last_success_at: string | null;
+  last_error: string | null;
+  last_error_details: {
+    test_host?: string | null;
+    outbound_ip?: string | null;
+    checked_at?: string | null;
+    account_info?: Record<string, unknown> | null;
+    parked_domain?: Record<string, unknown> | null;
+  } | null;
+  updated_at: string;
+}
+
+export interface ScreenshotProviderConfig {
+  id: number;
+  provider: string;
+  env_var_name: string;
+  fallback_provider: string;
+  fallback_env_var: string;
+  is_configured: boolean;
+  last_test_status: 'valid' | 'invalid' | 'missing' | 'error' | null;
+  last_tested_at: string | null;
+  last_success_at: string | null;
+  last_error: string | null;
+  usage_summary: {
+    total_incidents?: number;
+    captured_count?: number;
+    failed_count?: number;
+    last_30d_captured?: number;
+    provider_quota_remaining?: string | null;
+    provider_quota_limit?: string | null;
+    fallback_healthy?: boolean | null;
+    fallback_error?: string | null;
+  } | null;
   updated_at: string;
 }
 
@@ -494,12 +599,24 @@ export interface CveFinding {
 
 export interface ParkedCheck {
   source: 'apivoid' | 'builtin';
+  status?: 'verified' | 'cached' | 'fallback' | 'unavailable';
+  cached?: boolean;
+  cached_at?: string | null;
+  fallback_used?: boolean;
+  fallback_note?: string | null;
   is_parked: boolean | null;
   is_inactive: boolean | null;
   is_for_sale: boolean | null;
+  a_records_found?: boolean | null;
+  ns_records_found?: boolean | null;
+  mx_records_found?: boolean | null;
+  txt_records_found?: boolean | null;
+  elapsed_ms?: number | null;
   dns: { A: string[]; NS: string[]; MX: string[]; TXT: string[] } | null;
   reason: string | null;
   error: string | null;
+  diagnosis_code?: string | null;
+  last_error_at?: string | null;
   checked_at: string;
 }
 
