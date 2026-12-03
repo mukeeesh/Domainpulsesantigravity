@@ -3,7 +3,96 @@ import { createClient } from '@supabase/supabase-js';
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string;
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
 
-export const supabase = createClient(supabaseUrl, supabaseAnonKey);
+const AUTH_PERSISTENCE_KEY = 'dp_auth_persistence';
+
+export function getAuthPersistence(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    return window.localStorage.getItem(AUTH_PERSISTENCE_KEY) !== 'session';
+  } catch {
+    return true;
+  }
+}
+
+export function setAuthPersistence(remember: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(AUTH_PERSISTENCE_KEY, remember ? 'local' : 'session');
+    // Remove auth tokens from the inactive storage tier so sessions cannot leak across modes
+    const inactive = remember ? window.sessionStorage : window.localStorage;
+    for (let i = inactive.length - 1; i >= 0; i--) {
+      const k = inactive.key(i);
+      if (k && k.startsWith('sb-')) {
+        inactive.removeItem(k);
+      }
+    }
+  } catch {
+    // Ignore storage access errors in restricted frames
+  }
+}
+
+export function clearAllAuthStorage(): void {
+  if (typeof window === 'undefined') return;
+  for (const store of [window.localStorage, window.sessionStorage]) {
+    try {
+      for (let i = store.length - 1; i >= 0; i--) {
+        const k = store.key(i);
+        if (k && k.startsWith('sb-')) {
+          store.removeItem(k);
+        }
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+}
+
+const authStorage = {
+  getItem: (key: string): string | null => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const useLocal = getAuthPersistence();
+      return useLocal
+        ? window.localStorage.getItem(key)
+        : window.sessionStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  setItem: (key: string, value: string): void => {
+    if (typeof window === 'undefined') return;
+    try {
+      const useLocal = getAuthPersistence();
+      if (useLocal) {
+        window.sessionStorage.removeItem(key);
+        window.localStorage.setItem(key, value);
+      } else {
+        window.localStorage.removeItem(key);
+        window.sessionStorage.setItem(key, value);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  },
+  removeItem: (key: string): void => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.removeItem(key);
+      window.sessionStorage.removeItem(key);
+    } catch {
+      // Ignore storage errors
+    }
+  },
+};
+
+export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+  auth: {
+    storage: authStorage,
+    persistSession: true,
+    autoRefreshToken: true,
+    detectSessionInUrl: true,
+  },
+});
 
 export type DomainStatus = 'up' | 'down' | 'unknown';
 
@@ -227,6 +316,7 @@ export interface Profile {
   email: string;
   full_name: string | null;
   alert_email?: string | null;
+  email_alerts_enabled?: boolean;
   role: UserRole;
   membership_status: MembershipStatus;
   paid_until: string | null;
@@ -234,6 +324,17 @@ export interface Profile {
   verified_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface AdminAuditLog {
+  id: string;
+  admin_id: string | null;
+  admin_email: string | null;
+  action: string;
+  target_user_id: string | null;
+  target_email: string | null;
+  details: Record<string, unknown> | null;
+  created_at: string;
 }
 
 export type TicketStatus = 'OPEN' | 'IN PROGRESS' | 'RESOLVED' | 'CLOSED';
@@ -263,6 +364,16 @@ export interface TicketMessage {
   created_at: string;
 }
 
+export type EmailDeliveryStatus =
+  | 'queued'
+  | 'accepted'
+  | 'delivered'
+  | 'bounced'
+  | 'failed'
+  | 'not_configured'
+  | 'disabled'
+  | 'pending';
+
 export interface EmailAlert {
   id: string;
   user_id: string | null;
@@ -270,13 +381,18 @@ export interface EmailAlert {
   domain_name: string | null;
   incident_id?: string | null;
   incident_ref?: string | null;
+  idempotency_key?: string | null;
   alert_type: string;
   previous_status: string | null;
   new_status: string | null;
   subject?: string | null;
   recipient?: string | null;
+  provider?: string | null;
+  provider_message_id?: string | null;
   sent_ok: boolean;
-  delivery_status?: 'pending' | 'delivered' | 'failed' | 'not_configured';
+  delivery_status?: EmailDeliveryStatus;
+  retry_count?: number;
+  last_attempt_at?: string | null;
   error: string | null;
   created_at: string;
 }

@@ -1,4 +1,4 @@
-import { supabase, type Domain, type DomainIntel, type BrandAbuseAlert, type CveFinding, type BrandKeyword, type BrandWatchDomain, type BrandWatchRun, type SupportTicket, type TicketMessage, type TicketPriority, type TicketStatus, type EmailAlert, type MonitoringIncident, type IncidentEvent, type FounderProfile, type Profile, type MembershipStatus } from '@/lib/supabase';
+import { supabase, type AdminAuditLog, type Domain, type DomainIntel, type BrandAbuseAlert, type CveFinding, type BrandKeyword, type BrandWatchDomain, type BrandWatchRun, type SupportTicket, type TicketMessage, type TicketPriority, type TicketStatus, type EmailAlert, type MonitoringIncident, type IncidentEvent, type FounderProfile, type Profile, type MembershipStatus } from '@/lib/supabase';
 import { normalizeUrl, normalizeDomainName } from '@/lib/format';
 
 export function userFacingError(error: unknown, fallback = 'Something went wrong. Please try again.'): string {
@@ -55,9 +55,6 @@ async function recordUserMonitoringActivity(params: {
   eventType: string;
   title: string;
   details?: Record<string, unknown>;
-  alertType?: string;
-  subject?: string;
-  recipient?: string | null;
 }): Promise<void> {
   try {
     await supabase.from('incident_events').insert({
@@ -68,19 +65,6 @@ async function recordUserMonitoringActivity(params: {
       title: params.title,
       details: params.details ?? null,
     });
-    if (params.alertType && params.subject) {
-      await supabase.from('email_alerts').insert({
-        user_id: params.userId,
-        domain_id: params.domainId ?? null,
-        domain_name: params.domainName,
-        alert_type: params.alertType,
-        subject: params.subject,
-        recipient: params.recipient ?? null,
-        sent_ok: true,
-        delivery_status: 'delivered',
-        error: null,
-      });
-    }
   } catch {
     // Audit logging must never block core domain CRUD
   }
@@ -136,8 +120,6 @@ export async function addDomain(rawUrl: string, alertEmail?: string | null): Pro
       domainName: name,
       eventType: 'domain_duplicate',
       title: `Duplicate submission skipped — ${name} is already monitored`,
-      alertType: 'domain_duplicate',
-      subject: `[DomainPulses] Already Monitored – ${name}`,
     });
     throw new DuplicateDomainError(name, user.email);
   }
@@ -163,8 +145,6 @@ export async function addDomain(rawUrl: string, alertEmail?: string | null): Pro
         domainName: name,
         eventType: 'domain_duplicate',
         title: `Duplicate submission skipped — ${name} is already monitored`,
-        alertType: 'domain_duplicate',
-        subject: `[DomainPulses] Already Monitored – ${name}`,
       });
       throw new DuplicateDomainError(name, user.email);
     }
@@ -183,9 +163,6 @@ export async function addDomain(rawUrl: string, alertEmail?: string | null): Pro
     eventType: 'domain_added',
     title: `Domain added to monitoring: ${saved.name}`,
     details: { url: saved.url },
-    alertType: 'domain_added',
-    subject: `[DomainPulses] Domain Added – ${saved.name}`,
-    recipient: saved.alert_email ?? user.email ?? null,
   });
   return saved;
 }
@@ -679,6 +656,13 @@ export async function fetchEmailAlerts(allUsers = false): Promise<EmailAlert[]> 
   return (data ?? []) as EmailAlert[];
 }
 
+function isMissingSchemaError(err: unknown): boolean {
+  const value = err as { code?: unknown; message?: unknown } | null;
+  const code = typeof value?.code === 'string' ? value.code : '';
+  const msg = typeof value?.message === 'string' ? value.message.toLowerCase() : '';
+  return code === '42703' || code === '42P01' || code === 'PGRST204' || code === 'PGRST205' || msg.includes('does not exist') || msg.includes('schema cache');
+}
+
 export async function fetchMonitoringIncidents(allUsers = false): Promise<MonitoringIncident[]> {
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return [];
@@ -691,7 +675,10 @@ export async function fetchMonitoringIncidents(allUsers = false): Promise<Monito
     q = q.eq('user_id', user.id);
   }
   const { data, error } = await q;
-  if (error) throw error;
+  if (error) {
+    if (isMissingSchemaError(error)) return [];
+    throw error;
+  }
   return (data ?? []) as MonitoringIncident[];
 }
 
@@ -710,7 +697,10 @@ export async function fetchIncidentEvents(incidentId?: string, allUsers = false)
     q = q.eq('incident_id', incidentId);
   }
   const { data, error } = await q;
-  if (error) throw error;
+  if (error) {
+    if (isMissingSchemaError(error)) return [];
+    throw error;
+  }
   return (data ?? []) as IncidentEvent[];
 }
 
@@ -743,6 +733,43 @@ export async function setMembership(profileId: string, status: MembershipStatus,
     p_paid_until: paidUntil,
   });
   if (error) throw error;
+}
+
+export interface DeleteUserResult {
+  deleted: boolean;
+  user_id: string;
+  email: string;
+  deleted_domains_count?: number;
+  screenshots_removed?: number;
+}
+
+export async function adminDeleteUser(targetUserId: string): Promise<DeleteUserResult> {
+  const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/admin-delete-user`;
+  const response = await fetchEdgeWithAuth(
+    url,
+    {
+      method: 'POST',
+      body: JSON.stringify({ target_user_id: targetUserId }),
+      timeoutMs: 30000,
+    },
+    true,
+    0,
+  );
+  const json = await response.json().catch(() => ({})) as { error?: string } & Partial<DeleteUserResult>;
+  if (!response.ok || !json.deleted) {
+    throw new Error(json.error || `Failed to delete user (HTTP ${response.status})`);
+  }
+  return json as DeleteUserResult;
+}
+
+export async function fetchAdminAuditLogs(limit = 50): Promise<AdminAuditLog[]> {
+  const { data, error } = await supabase
+    .from('admin_audit_logs')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(limit);
+  if (error) throw error;
+  return (data ?? []) as AdminAuditLog[];
 }
 
 // ---------- Founder profile (About page) ----------
@@ -793,16 +820,79 @@ export async function fetchBrandAbuseAlerts(domainId: string): Promise<BrandAbus
   return (data ?? []) as BrandAbuseAlert[];
 }
 
-export async function getAlertEmail(): Promise<string | null> {
+export interface AlertSettings {
+  alertEmail: string | null;
+  accountEmail: string | null;
+  enabled: boolean;
+}
+
+export async function getAlertSettings(): Promise<AlertSettings> {
   const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return null;
+  if (!user) return { alertEmail: null, accountEmail: null, enabled: true };
   const { data, error } = await supabase
     .from('profiles')
-    .select('alert_email')
+    .select('alert_email, email, email_alerts_enabled')
     .eq('id', user.id)
     .maybeSingle();
-  if (error) throw error;
-  return (data as { alert_email: string | null } | null)?.alert_email ?? null;
+  if (error) {
+    if (isMissingSchemaError(error)) {
+      const { data: legacyData, error: legacyErr } = await supabase
+        .from('profiles')
+        .select('alert_email, email')
+        .eq('id', user.id)
+        .maybeSingle();
+      if (legacyErr) throw legacyErr;
+      const legacy = legacyData as { alert_email?: string | null; email?: string | null } | null;
+      return {
+        alertEmail: legacy?.alert_email ?? null,
+        accountEmail: legacy?.email ?? user.email ?? null,
+        enabled: true,
+      };
+    }
+    throw error;
+  }
+  const row = data as { alert_email?: string | null; email?: string | null; email_alerts_enabled?: boolean | null } | null;
+  return {
+    alertEmail: row?.alert_email ?? null,
+    accountEmail: row?.email ?? user.email ?? null,
+    enabled: row?.email_alerts_enabled !== false,
+  };
+}
+
+export async function saveAlertSettings(params: { alertEmail: string | null; enabled: boolean }): Promise<void> {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) throw new Error('Please sign in again to save alert settings.');
+  const normalized = normalizeOptionalEmail(params.alertEmail);
+  const { error } = await supabase
+    .from('profiles')
+    .update({
+      alert_email: normalized,
+      email_alerts_enabled: params.enabled,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', user.id);
+  if (error) {
+    if (isMissingSchemaError(error)) {
+      const { error: legacyErr } = await supabase
+        .from('profiles')
+        .update({
+          alert_email: normalized,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', user.id);
+      if (legacyErr) throw legacyErr;
+      if (!params.enabled) {
+        throw new Error('Recipient saved, but toggling email notifications requires pushing the latest database migration.');
+      }
+      return;
+    }
+    throw error;
+  }
+}
+
+export async function getAlertEmail(): Promise<string | null> {
+  const settings = await getAlertSettings();
+  return settings.alertEmail;
 }
 
 export async function setAlertEmail(email: string | null): Promise<void> {
@@ -818,6 +908,8 @@ export async function setAlertEmail(email: string | null): Promise<void> {
 
 export interface EmailTestResult {
   sent: boolean;
+  delivery_status?: string;
+  provider_message_id?: string | null;
   recipient?: string;
   error: string | null;
 }
@@ -836,7 +928,41 @@ export async function sendTestAlertEmail(options?: { email?: string | null; doma
     throw new Error(await parseEdgeError(response, 'Email test failed'));
   }
   const json = await response.json();
-  return { sent: !!json.sent, recipient: json.recipient, error: json.error ?? null };
+  return {
+    sent: !!json.sent,
+    delivery_status: json.delivery_status,
+    provider_message_id: json.provider_message_id ?? null,
+    recipient: json.recipient,
+    error: json.error ?? null,
+  };
+}
+
+export interface RetryEmailResult {
+  ok: boolean;
+  delivery_status: string;
+  provider_message_id?: string | null;
+  recipient?: string | null;
+  error: string | null;
+}
+
+export async function retryEmailAlert(alertId: string, mode: 'retry' | 'sync_status' = 'retry'): Promise<RetryEmailResult> {
+  const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/retry-email-alert`;
+  const response = await fetchEdgeWithAuth(url, {
+    method: 'POST',
+    body: JSON.stringify({ alert_id: alertId, mode }),
+    timeoutMs: 20000,
+  }, true, 0);
+  const json = await response.json().catch(() => ({})) as Partial<RetryEmailResult>;
+  if (!response.ok && !json.delivery_status) {
+    throw new Error(json.error || `Request failed (HTTP ${response.status})`);
+  }
+  return {
+    ok: !!json.ok,
+    delivery_status: json.delivery_status ?? 'failed',
+    provider_message_id: json.provider_message_id ?? null,
+    recipient: json.recipient ?? null,
+    error: json.error ?? null,
+  };
 }
 
 export async function scanCves(domain: Domain): Promise<{ found: number }> {

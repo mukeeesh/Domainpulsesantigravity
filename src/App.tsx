@@ -26,7 +26,7 @@ import { PrivacyPage, TermsPage } from '@/pages/LegalPages';
 
 export type Route =
   | { page: 'dashboard' }
-  | { page: 'alerts' }
+  | { page: 'alerts'; incidentRef?: string | null }
   | { page: 'about' }
   | { page: 'tickets' }
   | { page: 'admin' }
@@ -34,8 +34,13 @@ export type Route =
   | { page: 'terms' };
 
 function parseHash(): Route {
-  const h = window.location.hash.replace(/^#\/?/, '');
-  if (h === 'alerts') return { page: 'alerts' };
+  const raw = window.location.hash.replace(/^#\/?/, '');
+  const [pathPart, queryPart] = raw.split('?');
+  const h = pathPart ?? '';
+  if (h === 'alerts') {
+    const params = new URLSearchParams(queryPart ?? '');
+    return { page: 'alerts', incidentRef: params.get('incident') };
+  }
   if (h === 'about') return { page: 'about' };
   if (h === 'tickets') return { page: 'tickets' };
   if (h === 'admin') return { page: 'admin' };
@@ -177,7 +182,7 @@ function Shell({ route, setRoute, isAdmin, profile, signOut }: ShellProps) {
 
       <main className="flex-1">
         {route.page === 'dashboard' && <Dashboard />}
-        {route.page === 'alerts' && <EmailAlertsPage />}
+        {route.page === 'alerts' && <EmailAlertsPage initialIncidentRef={route.incidentRef ?? null} />}
         {route.page === 'about' && <AboutPage />}
         {route.page === 'tickets' && <TicketsPage isAdmin={isAdmin} />}
         {route.page === 'admin' && <AdminPage />}

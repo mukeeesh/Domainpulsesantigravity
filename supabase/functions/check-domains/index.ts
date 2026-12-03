@@ -26,6 +26,7 @@ interface IncidentRow {
   detected_at: string;
   last_success_at: string | null;
   downtime_email_sent: boolean;
+  recovery_email_sent?: boolean;
   screenshot_path: string | null;
 }
 
@@ -56,6 +57,33 @@ const BROWSER_HEADERS: Record<string, string> = {
   "Upgrade-Insecure-Requests": "1",
 };
 
+function isBlockedIpAddress(ipRaw: string): boolean {
+  const ip = ipRaw.trim().toLowerCase();
+  if (!ip) return true;
+  const ipv4 = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    );
+  }
+  // IPv6 loopback, link-local, unique-local, multicast, or IPv4-mapped private
+  const clean6 = ip.replace(/^\[|\]$/g, "");
+  if (clean6 === "::" || clean6 === "::1" || clean6.startsWith("fe80:") || clean6.startsWith("fc") || clean6.startsWith("fd") || clean6.startsWith("ff")) {
+    return true;
+  }
+  const mappedV4 = clean6.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+  if (mappedV4) return isBlockedIpAddress(mappedV4[1]);
+  return false;
+}
+
 function isBlockedTargetHost(hostname: string): boolean {
   const h = hostname.trim().toLowerCase();
   if (!h || !h.includes(".")) return true;
@@ -69,22 +97,41 @@ function isBlockedTargetHost(hostname: string): boolean {
   ) {
     return true;
   }
-  const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (m) {
-    const [a, b] = [Number(m[1]), Number(m[2])];
-    if (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
-    ) {
-      return true;
+  return isBlockedIpAddress(h);
+}
+
+async function resolvePublicHostCheck(hostname: string): Promise<{ ok: true; dnsSummary: string } | { ok: false; error: string }> {
+  try {
+    const [aResp, aaaaResp] = await Promise.all([
+      fetch(`https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=A`, { signal: AbortSignal.timeout(4000) }),
+      fetch(`https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=AAAA`, { signal: AbortSignal.timeout(4000) }),
+    ]);
+    const ips: string[] = [];
+    let nxdomain = false;
+    if (aResp.ok) {
+      const aJson = await aResp.json() as { Status?: number; Answer?: Array<{ type?: number; data?: string }> };
+      if (aJson.Status === 3) nxdomain = true;
+      for (const ans of aJson.Answer ?? []) {
+        if (ans.type === 1 && typeof ans.data === "string") ips.push(ans.data);
+      }
     }
+    if (aaaaResp.ok) {
+      const aaaaJson = await aaaaResp.json() as { Answer?: Array<{ type?: number; data?: string }> };
+      for (const ans of aaaaJson.Answer ?? []) {
+        if (ans.type === 28 && typeof ans.data === "string") ips.push(ans.data);
+      }
+    }
+    for (const ip of ips) {
+      if (isBlockedIpAddress(ip)) {
+        return { ok: false, error: `DNS resolved ${hostname} to a blocked internal/private IP (${ip})` };
+      }
+    }
+    if (nxdomain) return { ok: true, dnsSummary: "NXDOMAIN (domain does not resolve)" };
+    if (ips.length === 0) return { ok: true, dnsSummary: "No A/AAAA records found" };
+    return { ok: true, dnsSummary: `Resolved (${ips[0]})` };
+  } catch (err) {
+    return { ok: true, dnsSummary: `DNS check error: ${err instanceof Error ? err.message : String(err)}` };
   }
-  return false;
 }
 
 function validatePublicHttpUrl(rawUrl: string): { ok: true; hostname: string; url: string } | { ok: false; error: string } {
@@ -102,22 +149,6 @@ function validatePublicHttpUrl(rawUrl: string): { ok: true; hostname: string; ur
     return { ok: true, hostname: parsed.hostname.toLowerCase(), url: parsed.toString() };
   } catch {
     return { ok: false, error: "Invalid domain URL" };
-  }
-}
-
-async function resolveDnsStatus(hostname: string): Promise<string> {
-  try {
-    const resp = await fetch(`https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=A`, {
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!resp.ok) return `DNS lookup HTTP ${resp.status}`;
-    const json = await resp.json() as { Status?: number; Answer?: Array<{ data?: string }> };
-    if (json.Status === 3) return "NXDOMAIN (domain does not resolve)";
-    const answers = (json.Answer ?? []).filter((a) => typeof a.data === "string");
-    if (answers.length === 0) return "No A records found";
-    return `Resolved (${answers[0].data})`;
-  } catch (err) {
-    return `DNS check error: ${err instanceof Error ? err.message : String(err)}`;
   }
 }
 
@@ -158,17 +189,24 @@ function base64ToUint8Array(base64: string): Uint8Array {
 async function resolveOwnerRecipient(
   admin: ReturnType<typeof createClient>,
   domain: DomainRow,
-): Promise<{ recipient: string | null; fullName: string }> {
+): Promise<{ recipient: string | null; fullName: string; alertsEnabled: boolean }> {
   let fullName = "Customer";
   let recipient: string | null = domain.alert_email?.trim() || null;
+  let alertsEnabled = true;
 
   if (domain.user_id) {
     const { data: profile } = await admin
       .from("profiles")
-      .select("alert_email, email, full_name")
+      .select("alert_email, email, full_name, email_alerts_enabled")
       .eq("id", domain.user_id)
       .maybeSingle();
-    const p = profile as { alert_email?: string | null; email?: string | null; full_name?: string | null } | null;
+    const p = profile as {
+      alert_email?: string | null;
+      email?: string | null;
+      full_name?: string | null;
+      email_alerts_enabled?: boolean | null;
+    } | null;
+    if (p?.email_alerts_enabled === false) alertsEnabled = false;
     if (p?.full_name?.trim()) fullName = p.full_name.trim();
     if (!recipient) {
       recipient = p?.alert_email?.trim() || p?.email?.trim() || null;
@@ -184,7 +222,7 @@ async function resolveOwnerRecipient(
     recipient = (setting as { email: string | null } | null)?.email ?? null;
   }
 
-  return { recipient, fullName };
+  return { recipient, fullName, alertsEnabled };
 }
 
 async function dispatchEmailAndLog(
@@ -197,43 +235,77 @@ async function dispatchEmailAndLog(
     previousStatus: string;
     newStatus: string;
     recipient: string | null;
+    alertsEnabled: boolean;
     subject: string;
     html: string;
     attachments?: Array<{ filename: string; content: string }>;
   },
-): Promise<{ delivered: boolean; status: "delivered" | "failed" | "not_configured"; error: string | null }> {
+): Promise<{ delivered: boolean; status: "accepted" | "failed" | "not_configured" | "disabled"; messageId: string | null; error: string | null }> {
+  const idempotencyKey = `incident:${params.incidentId}:${params.alertType}`;
   const resendKey = Deno.env.get("RESEND_API_KEY")?.trim();
+  const nowIso = new Date().toISOString();
+
+  // Idempotency guard: if an alert with this key already exists and was accepted/delivered, never re-send
+  const { data: existingAlert } = await admin
+    .from("email_alerts")
+    .select("id, delivery_status, provider_message_id, error")
+    .eq("idempotency_key", idempotencyKey)
+    .maybeSingle();
+
+  const prev = existingAlert as { id?: string; delivery_status?: string; provider_message_id?: string | null; error?: string | null } | null;
+  if (prev?.id && (prev.delivery_status === "accepted" || prev.delivery_status === "delivered")) {
+    return {
+      delivered: true,
+      status: "accepted",
+      messageId: prev.provider_message_id ?? null,
+      error: null,
+    };
+  }
+
   const recordAlert = async (
-    delivered: boolean,
-    deliveryStatus: "delivered" | "failed" | "not_configured",
+    accepted: boolean,
+    deliveryStatus: "accepted" | "failed" | "not_configured" | "disabled",
     errorText: string | null,
+    providerMessageId: string | null,
   ) => {
-    await admin.from("email_alerts").insert({
-      user_id: params.domain.user_id,
-      domain_id: params.domain.id,
-      domain_name: params.domain.name,
-      incident_id: params.incidentId,
-      incident_ref: params.incidentRef,
-      alert_type: params.alertType,
-      previous_status: params.previousStatus,
-      new_status: params.newStatus,
-      subject: params.subject,
-      recipient: params.recipient,
-      sent_ok: delivered,
-      delivery_status: deliveryStatus,
-      error: errorText,
-    });
+    await admin.from("email_alerts").upsert(
+      {
+        user_id: params.domain.user_id,
+        domain_id: params.domain.id,
+        domain_name: params.domain.name,
+        incident_id: params.incidentId,
+        incident_ref: params.incidentRef,
+        idempotency_key: idempotencyKey,
+        alert_type: params.alertType,
+        previous_status: params.previousStatus,
+        new_status: params.newStatus,
+        subject: params.subject,
+        recipient: params.recipient,
+        provider: "resend",
+        provider_message_id: providerMessageId,
+        sent_ok: accepted,
+        delivery_status: deliveryStatus,
+        last_attempt_at: nowIso,
+        error: errorText,
+      },
+      { onConflict: "idempotency_key" },
+    );
   };
 
+  if (!params.alertsEnabled) {
+    const msg = "Email notifications are disabled by account settings.";
+    await recordAlert(false, "disabled", msg, null);
+    return { delivered: false, status: "disabled", messageId: null, error: msg };
+  }
   if (!resendKey) {
     const msg = "RESEND_API_KEY not configured";
-    await recordAlert(false, "not_configured", msg);
-    return { delivered: false, status: "not_configured", error: msg };
+    await recordAlert(false, "not_configured", msg, null);
+    return { delivered: false, status: "not_configured", messageId: null, error: msg };
   }
   if (!params.recipient) {
     const msg = "No recipient email configured for this domain or account";
-    await recordAlert(false, "not_configured", msg);
-    return { delivered: false, status: "not_configured", error: msg };
+    await recordAlert(false, "not_configured", msg, null);
+    return { delivered: false, status: "not_configured", messageId: null, error: msg };
   }
 
   const from = Deno.env.get("RESEND_FROM_EMAIL") ?? "Domain Monitor <onboarding@resend.dev>";
@@ -253,8 +325,13 @@ async function dispatchEmailAndLog(
         signal: AbortSignal.timeout(10000),
       });
       if (resp.ok) {
-        await recordAlert(true, "delivered", null);
-        return { delivered: true, status: "delivered", error: null };
+        let messageId: string | null = null;
+        try {
+          const okJson = await resp.json() as { id?: string };
+          messageId = okJson?.id ?? null;
+        } catch { /* ignore */ }
+        await recordAlert(true, "accepted", null, messageId);
+        return { delivered: true, status: "accepted", messageId, error: null };
       }
       const text = await resp.text();
       let reason = `Email API error ${resp.status}`;
@@ -269,8 +346,8 @@ async function dispatchEmailAndLog(
     if (attempt === 1) await new Promise((r) => setTimeout(r, 1000));
   }
 
-  await recordAlert(false, "failed", lastError);
-  return { delivered: false, status: "failed", error: lastError };
+  await recordAlert(false, "failed", lastError, null);
+  return { delivered: false, status: "failed", messageId: null, error: lastError };
 }
 
 async function captureOfflineScreenshot(
@@ -306,6 +383,18 @@ async function captureOfflineScreenshot(
       path: null,
       capturedAt: null,
       error: `SSRF guard blocked screenshot URL: ${target.error}`,
+      signedUrl: null,
+      base64Png: null,
+    };
+  }
+
+  const dnsSsrfCheck = await resolvePublicHostCheck(target.hostname);
+  if (!dnsSsrfCheck.ok) {
+    return {
+      status: "failed",
+      path: null,
+      capturedAt: null,
+      error: `SSRF guard blocked resolved destination: ${dnsSsrfCheck.error}`,
       signedUrl: null,
       base64Png: null,
     };
@@ -449,7 +538,15 @@ async function probeDomainAvailability(domain: DomainRow): Promise<ProbeOutcome>
     return outcome;
   }
 
-  const dnsPromise = resolveDnsStatus(urlCheck.hostname);
+  const dnsCheck = await resolvePublicHostCheck(urlCheck.hostname);
+  if (!dnsCheck.ok) {
+    outcome.dns_status = "Blocked";
+    outcome.error_kind = "ssrf_blocked";
+    outcome.error = dnsCheck.error;
+    return outcome;
+  }
+
+  const dnsPromise = Promise.resolve(dnsCheck.dnsSummary);
   const maxAttempts = 2;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -652,14 +749,15 @@ Deno.serve(async (req: Request) => {
 
       if (result.status === "up") {
         // Resolve any open incident before clearing domain downtime timestamps
-        const { data: openIncData } = await adminClient
-          .from("monitoring_incidents")
-          .select("id, incident_ref, detected_at, last_success_at, downtime_email_sent, screenshot_path")
-          .eq("domain_id", domain.id)
-          .eq("status", "OPEN")
-          .order("detected_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
+      // Check IncidentRow union in case recovery_email_sent isn't selected
+      const { data: openIncData } = await adminClient
+        .from("monitoring_incidents")
+        .select("id, incident_ref, detected_at, last_success_at, downtime_email_sent, recovery_email_sent, screenshot_path")
+        .eq("domain_id", domain.id)
+        .eq("status", "OPEN")
+        .order("detected_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
 
         const openInc = openIncData as IncidentRow | null;
         await supabase
@@ -716,7 +814,9 @@ Deno.serve(async (req: Request) => {
             details: { duration_seconds: durationSec, http_status: result.status_code, response_time_ms: result.response_time_ms },
           });
 
-          const { recipient, fullName } = await resolveOwnerRecipient(adminClient, domain);
+          const { recipient, fullName, alertsEnabled } = await resolveOwnerRecipient(adminClient, domain);
+          const appUrl = (Deno.env.get("APP_PUBLIC_URL") ?? "https://domainpulses.netlify.app").replace(/\/+$/, "");
+          const incidentUrl = `${appUrl}/#/alerts?incident=${encodeURIComponent(incRef)}`;
           const subject = `[DomainPulses Recovery] Website Online – ${domain.name}`;
           const html = `<div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px">
             <h2 style="color:#059669;margin-top:0">DomainPulses – Website Recovery Notice</h2>
@@ -730,10 +830,20 @@ Deno.serve(async (req: Request) => {
               <tr><td style="padding:4px 0;font-weight:600">Recovery HTTP Status:</td><td>${result.status_code ?? "OK"}</td></tr>
               <tr><td style="padding:4px 0;font-weight:600">Response Time:</td><td>${result.response_time_ms ?? 0}ms</td></tr>
             </table>
+            <p style="margin:14px 0"><a href="${incidentUrl}" style="display:inline-block;background:#059669;color:#ffffff;padding:8px 14px;border-radius:8px;text-decoration:none;font-size:13px">View Incident ${incRef}</a></p>
             <p style="color:#64748b;font-size:12px">Original incident ${incRef} has been marked RESOLVED in your Email Alerts dashboard.</p>
           </div>`;
 
-          if (openInc) {
+          if (openInc && !openInc.recovery_email_sent) {
+            await logIncidentEvent(adminClient, {
+              userId: domain.user_id,
+              domainId: domain.id,
+              domainName: domain.name,
+              incidentId: openInc.id,
+              incidentRef: incRef,
+              eventType: "email_queued",
+              title: alertsEnabled ? `Recovery email queued for ${recipient ?? "configured recipient"}` : "Recovery email skipped — notifications disabled",
+            });
             const mailRes = await dispatchEmailAndLog(adminClient, {
               domain,
               incidentId: openInc.id,
@@ -742,6 +852,7 @@ Deno.serve(async (req: Request) => {
               previousStatus: "down",
               newStatus: "up",
               recipient,
+              alertsEnabled,
               subject,
               html,
             });
@@ -754,11 +865,11 @@ Deno.serve(async (req: Request) => {
               domainName: domain.name,
               incidentId: openInc.id,
               incidentRef: incRef,
-              eventType: "recovery_email_dispatched",
+              eventType: mailRes.status === "disabled" ? "email_skipped_disabled" : "recovery_email_dispatched",
               title: mailRes.delivered
-                ? `Recovery email dispatched to ${recipient}`
-                : `Recovery email not delivered (${mailRes.error ?? mailRes.status})`,
-              details: { recipient, delivery_status: mailRes.status, error: mailRes.error },
+                ? `Recovery email accepted by provider for ${recipient}`
+                : `Recovery email ${mailRes.status}: ${mailRes.error ?? mailRes.status}`,
+              details: { recipient, delivery_status: mailRes.status, provider_message_id: mailRes.messageId, error: mailRes.error },
             });
           }
         }
@@ -837,7 +948,7 @@ Deno.serve(async (req: Request) => {
 
             const prevGood = prevShot as { last_good_screenshot_path?: string | null; last_good_screenshot_at?: string | null } | null;
 
-            const { data: insertedInc } = await adminClient
+            const { data: insertedInc, error: insertIncErr } = await adminClient
               .from("monitoring_incidents")
               .insert({
                 user_id: domain.user_id,
@@ -856,7 +967,12 @@ Deno.serve(async (req: Request) => {
                 last_good_screenshot_at: prevGood?.last_good_screenshot_at ?? null,
               })
               .select("id, incident_ref, detected_at, last_success_at, downtime_email_sent, screenshot_path")
-              .single();
+              .maybeSingle();
+
+            if (insertIncErr && insertIncErr.code === "23505") {
+              // Concurrent worker already opened the single active incident for this domain
+              return result;
+            }
 
             const incident = insertedInc as IncidentRow | null;
             if (incident) {
@@ -874,6 +990,16 @@ Deno.serve(async (req: Request) => {
                   dns: result.dns_status,
                   tls: result.tls_status,
                 },
+              });
+
+              await logIncidentEvent(adminClient, {
+                userId: domain.user_id,
+                domainId: domain.id,
+                domainName: domain.name,
+                incidentId: incident.id,
+                incidentRef: incident.incident_ref,
+                eventType: "screenshot_initiated",
+                title: `Screenshot capture initiated for ${domain.name}`,
               });
 
               const shot = await captureOfflineScreenshot(adminClient, domain, incident);
@@ -904,7 +1030,9 @@ Deno.serve(async (req: Request) => {
                 details: { screenshot_status: shot.status, screenshot_path: shot.path, error: shot.error },
               });
 
-              const { recipient, fullName } = await resolveOwnerRecipient(adminClient, domain);
+              const { recipient, fullName, alertsEnabled } = await resolveOwnerRecipient(adminClient, domain);
+              const appUrl = (Deno.env.get("APP_PUBLIC_URL") ?? "https://domainpulses.netlify.app").replace(/\/+$/, "");
+              const incidentUrl = `${appUrl}/#/alerts?incident=${encodeURIComponent(incident.incident_ref)}`;
               const subject = `[DomainPulses Alert] Website Offline – ${domain.name}`;
               const screenshotSection = shot.signedUrl
                 ? `<p><strong>Screenshot Evidence:</strong> Captured at ${shot.capturedAt}. <a href="${shot.signedUrl}">View authenticated screenshot</a></p>`
@@ -927,9 +1055,20 @@ Deno.serve(async (req: Request) => {
                   <tr><td style="padding:4px 0;font-weight:600">Failure Reason:</td><td>${result.error ?? "Connection failed"}</td></tr>
                 </table>
                 ${screenshotSection}
+                <p style="margin:14px 0"><a href="${incidentUrl}" style="display:inline-block;background:#dc2626;color:#ffffff;padding:8px 14px;border-radius:8px;text-decoration:none;font-size:13px">View Incident ${incident.incident_ref}</a></p>
                 <p style="color:#334155;font-size:13px"><strong>Recommended Action:</strong> Investigate the hosting provider, DNS configuration, web server availability, and SSL/TLS configuration.</p>
                 <p style="color:#64748b;font-size:12px">Regards,<br/>DomainPulses Security Monitoring</p>
               </div>`;
+
+              await logIncidentEvent(adminClient, {
+                userId: domain.user_id,
+                domainId: domain.id,
+                domainName: domain.name,
+                incidentId: incident.id,
+                incidentRef: incident.incident_ref,
+                eventType: "email_queued",
+                title: alertsEnabled ? `Downtime email alert queued for ${recipient ?? "configured recipient"}` : "Downtime email alert skipped — notifications disabled",
+              });
 
               const mailRes = await dispatchEmailAndLog(adminClient, {
                 domain,
@@ -939,6 +1078,7 @@ Deno.serve(async (req: Request) => {
                 previousStatus: domain.last_status ?? "up",
                 newStatus: "down",
                 recipient,
+                alertsEnabled,
                 subject,
                 html,
                 attachments: shot.base64Png
@@ -955,11 +1095,11 @@ Deno.serve(async (req: Request) => {
                 domainName: domain.name,
                 incidentId: incident.id,
                 incidentRef: incident.incident_ref,
-                eventType: "email_dispatched",
+                eventType: mailRes.status === "disabled" ? "email_skipped_disabled" : "email_dispatched",
                 title: mailRes.delivered
-                  ? `Downtime email alert dispatched to ${recipient}`
+                  ? `Downtime email alert accepted by provider for ${recipient}`
                   : `Downtime email alert ${mailRes.status}: ${mailRes.error ?? "not delivered"}`,
-                details: { recipient, delivery_status: mailRes.status, error: mailRes.error },
+                details: { recipient, delivery_status: mailRes.status, provider_message_id: mailRes.messageId, error: mailRes.error },
               });
             }
           }

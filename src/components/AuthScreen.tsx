@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Radar, Loader2, Mail, Lock, User as UserIcon, AlertCircle, CheckCircle2, XCircle, Eye, EyeOff, ArrowRight } from 'lucide-react';
-import { supabase } from '@/lib/supabase';
+import { getAuthPersistence, setAuthPersistence, supabase } from '@/lib/supabase';
 import { signUpWithPolicy } from '@/lib/api';
 
 type Mode = 'login' | 'signup' | 'reset';
@@ -15,6 +15,7 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [fullName, setFullName] = useState('');
+  const [rememberMe, setRememberMe] = useState<boolean>(() => getAuthPersistence());
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -44,11 +45,13 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
     setBusy(true);
     try {
       if (mode === 'login') {
+        setAuthPersistence(rememberMe);
         const { error: err } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
         if (err) throw err;
         onSuccess();
       } else if (mode === 'signup') {
         if (!signupValid) throw new Error('Password does not meet all requirements.');
+        setAuthPersistence(true);
         await signUpWithPolicy(email.trim(), password, fullName.trim());
         const { error: err } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
         if (err) throw err;
@@ -216,6 +219,24 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
                       {confirmationValid ? 'Passwords match.' : 'Passwords do not match.'}
                     </p>
                   )}
+                </div>
+              )}
+
+              {mode === 'login' && (
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="rememberMe" className="flex cursor-pointer items-center gap-2 text-xs font-medium dark:text-slate-300 text-slate-700 select-none">
+                    <input
+                      id="rememberMe"
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="h-4 w-4 cursor-pointer rounded border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 accent-primary-600"
+                    />
+                    Remember me
+                  </label>
+                  <span className="text-[11px] dark:text-slate-500 text-slate-400">
+                    {rememberMe ? 'Stay signed in' : 'This browser session only'}
+                  </span>
                 </div>
               )}
 

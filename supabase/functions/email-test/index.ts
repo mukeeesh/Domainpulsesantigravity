@@ -105,23 +105,26 @@ Deno.serve(async (req: Request) => {
 
     let { data: profileRow, error: profErr } = await admin
       .from("profiles")
-      .select("alert_email")
+      .select("alert_email, email, email_alerts_enabled")
       .eq("id", user.id)
       .maybeSingle();
     if (profErr && userClient !== admin) {
       ({ data: profileRow } = await userClient
         .from("profiles")
-        .select("alert_email")
+        .select("alert_email, email, email_alerts_enabled")
         .eq("id", user.id)
         .maybeSingle());
     }
-    const profileAlertEmail = (profileRow as { alert_email?: string | null } | null)?.alert_email ?? null;
-
-    const recipient = requestedEmail || domainAlertEmail || profileAlertEmail;
+    const profileTyped = profileRow as { alert_email?: string | null; email?: string | null; email_alerts_enabled?: boolean | null } | null;
+    const profileAlertEmail = profileTyped?.alert_email ?? null;
+    const recipient = requestedEmail || domainAlertEmail || profileAlertEmail || profileTyped?.email || user.email || null;
+    const subject = domainName
+      ? `Alert email confirmed for ${domainName} — Domain Monitor`
+      : "Alert email confirmed — Domain Monitor";
 
     if (!recipient) {
       return new Response(
-        JSON.stringify({ sent: false, error: "No alert email is saved yet" }),
+        JSON.stringify({ sent: false, delivery_status: "not_configured", error: "No alert email is saved yet" }),
         { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
@@ -136,9 +139,7 @@ Deno.serve(async (req: Request) => {
       body: JSON.stringify({
         from: Deno.env.get("RESEND_FROM_EMAIL") ?? "Domain Monitor <onboarding@resend.dev>",
         to: [recipient],
-        subject: domainName
-          ? `Alert email confirmed for ${domainName} — Domain Monitor`
-          : "Alert email confirmed — Domain Monitor",
+        subject,
         html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px">
           <h2 style="color:#0f172a">Alert email confirmed</h2>
           <p style="color:#334155;font-size:14px;line-height:1.6">
@@ -163,14 +164,48 @@ Deno.serve(async (req: Request) => {
       if (resp.status === 403) {
         reason += " — the email provider only delivers to your own account address until a sending domain is verified at resend.com/domains";
       }
+      await admin.from("email_alerts").insert({
+        user_id: user.id,
+        domain_id: domainId,
+        domain_name: domainName,
+        alert_type: "test_email",
+        subject,
+        recipient,
+        provider: "resend",
+        sent_ok: false,
+        delivery_status: "failed",
+        last_attempt_at: new Date().toISOString(),
+        error: reason,
+      });
       return new Response(
-        JSON.stringify({ sent: false, error: reason }),
+        JSON.stringify({ sent: false, delivery_status: "failed", error: reason }),
         { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
 
+    let messageId: string | null = null;
+    try {
+      const okJson = await resp.json() as { id?: string };
+      messageId = okJson?.id ?? null;
+    } catch { /* ignore */ }
+
+    await admin.from("email_alerts").insert({
+      user_id: user.id,
+      domain_id: domainId,
+      domain_name: domainName,
+      alert_type: "test_email",
+      subject,
+      recipient,
+      provider: "resend",
+      provider_message_id: messageId,
+      sent_ok: true,
+      delivery_status: "accepted",
+      last_attempt_at: new Date().toISOString(),
+      error: null,
+    });
+
     return new Response(
-      JSON.stringify({ sent: true, recipient, error: null }),
+      JSON.stringify({ sent: true, delivery_status: "accepted", provider_message_id: messageId, recipient, error: null }),
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
     );
   } catch (err) {

@@ -1854,49 +1854,76 @@ Deno.serve(async (req: Request) => {
           else {
             abuseAlerts = newAlerts;
             const resendKey = Deno.env.get("RESEND_API_KEY");
-            if (resendKey) {
-              let recipient = typedDomain.alert_email?.trim() || null;
-              if (!recipient && typedDomain.user_id) {
-                const { data: ownerProf } = await supabase
-                  .from("profiles")
-                  .select("alert_email, email")
-                  .eq("id", typedDomain.user_id)
-                  .maybeSingle();
-                const p = ownerProf as { alert_email?: string | null; email?: string | null } | null;
-                recipient = p?.alert_email?.trim() || p?.email?.trim() || null;
-              }
-              if (recipient) {
-                try {
-                  const from = Deno.env.get("RESEND_FROM_EMAIL") ?? "Domain Monitor <onboarding@resend.dev>";
-                  const itemsHtml = newAlerts
-                    .slice(0, 10)
-                    .map((a) => `<li><strong>${a.matched_domain}</strong> (${a.abuse_type}, ${a.risk_severity})</li>`)
-                    .join("");
-                  const mailResp = await fetch("https://api.resend.com/emails", {
-                    method: "POST",
-                    headers: { Authorization: `Bearer ${resendKey}`, "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      from,
-                      to: [recipient],
-                      subject: `[Brand Abuse] ${newAlerts.length} new finding${newAlerts.length === 1 ? "" : "s"} for ${rawDomainName}`,
-                      html: `<div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px">
-                        <h2 style="color:#0f172a">Brand abuse alert: ${rawDomainName}</h2>
-                        <p style="color:#334155;font-size:14px">New lookalike or impersonation findings detected in your console:</p>
-                        <ul style="color:#334155;font-size:13px">${itemsHtml}</ul>
-                      </div>`,
-                    }),
-                    signal: AbortSignal.timeout(8000),
-                  });
-                  await supabase.from("email_alerts").insert({
-                    user_id: typedDomain.user_id,
-                    domain_id: domainId,
-                    domain_name: rawDomainName,
-                    alert_type: "brand_abuse",
-                    sent_ok: mailResp.ok,
-                    error: mailResp.ok ? null : `Email API error ${mailResp.status}`,
-                  });
-                } catch { /* best-effort notification */ }
-              }
+            let recipient = typedDomain.alert_email?.trim() || null;
+            let alertsEnabled = true;
+            if (typedDomain.user_id) {
+              const { data: ownerProf } = await supabase
+                .from("profiles")
+                .select("alert_email, email, email_alerts_enabled")
+                .eq("id", typedDomain.user_id)
+                .maybeSingle();
+              const p = ownerProf as { alert_email?: string | null; email?: string | null; email_alerts_enabled?: boolean | null } | null;
+              if (p?.email_alerts_enabled === false) alertsEnabled = false;
+              if (!recipient) recipient = p?.alert_email?.trim() || p?.email?.trim() || null;
+            }
+            const subject = `[Brand Abuse] ${newAlerts.length} new finding${newAlerts.length === 1 ? "" : "s"} for ${rawDomainName}`;
+            if (resendKey && recipient && alertsEnabled) {
+              try {
+                const from = Deno.env.get("RESEND_FROM_EMAIL") ?? "Domain Monitor <onboarding@resend.dev>";
+                const itemsHtml = newAlerts
+                  .slice(0, 10)
+                  .map((a) => `<li><strong>${a.matched_domain}</strong> (${a.abuse_type}, ${a.risk_severity})</li>`)
+                  .join("");
+                const mailResp = await fetch("https://api.resend.com/emails", {
+                  method: "POST",
+                  headers: { Authorization: `Bearer ${resendKey}`, "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    from,
+                    to: [recipient],
+                    subject,
+                    html: `<div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px">
+                      <h2 style="color:#0f172a">Brand abuse alert: ${rawDomainName}</h2>
+                      <p style="color:#334155;font-size:14px">New lookalike or impersonation findings detected in your console:</p>
+                      <ul style="color:#334155;font-size:13px">${itemsHtml}</ul>
+                    </div>`,
+                  }),
+                  signal: AbortSignal.timeout(8000),
+                });
+                let msgId: string | null = null;
+                if (mailResp.ok) {
+                  try {
+                    const m = await mailResp.json() as { id?: string };
+                    msgId = m?.id ?? null;
+                  } catch { /* ignore */ }
+                }
+                await supabase.from("email_alerts").insert({
+                  user_id: typedDomain.user_id,
+                  domain_id: domainId,
+                  domain_name: rawDomainName,
+                  alert_type: "brand_abuse",
+                  subject,
+                  recipient,
+                  provider: "resend",
+                  provider_message_id: msgId,
+                  sent_ok: mailResp.ok,
+                  delivery_status: mailResp.ok ? "accepted" : "failed",
+                  last_attempt_at: nowIso,
+                  error: mailResp.ok ? null : `Email API error ${mailResp.status}`,
+                });
+              } catch { /* best-effort notification */ }
+            } else if (!alertsEnabled && typedDomain.user_id) {
+              await supabase.from("email_alerts").insert({
+                user_id: typedDomain.user_id,
+                domain_id: domainId,
+                domain_name: rawDomainName,
+                alert_type: "brand_abuse",
+                subject,
+                recipient,
+                sent_ok: false,
+                delivery_status: "disabled",
+                last_attempt_at: nowIso,
+                error: "Email notifications are disabled in account settings.",
+              });
             }
           }
         }

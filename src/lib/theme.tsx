@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
-import { supabase } from '@/lib/supabase';
+import { clearAllAuthStorage, supabase } from '@/lib/supabase';
 import type { Profile } from '@/lib/supabase';
 
 type Theme = 'dark' | 'light';
@@ -130,9 +130,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   };
 
   const signOut = async () => {
-    await supabase.auth.signOut();
-    setSession(null);
-    setProfile(null);
+    try {
+      await supabase.auth.signOut();
+    } finally {
+      clearAllAuthStorage();
+      setSession(null);
+      setProfile(null);
+    }
   };
 
   const toggleTheme = () => setTheme((t) => (t === 'dark' ? 'light' : 'dark'));

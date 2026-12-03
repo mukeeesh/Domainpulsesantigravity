@@ -24,6 +24,7 @@ app = FastAPI(title="DomainPulses Screenshot Service", version="1.0.0")
 
 API_SECRET = os.getenv("SCREENSHOT_API_KEY", "").strip()
 NAV_TIMEOUT_MS = int(os.getenv("SCREENSHOT_TIMEOUT_MS", "12000"))
+MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024  # 5 MiB limit matching storage bucket
 
 BLOCKED_HOSTNAMES = {
     "localhost",
@@ -197,6 +198,15 @@ async def capture(req: CaptureRequest) -> CaptureResponse:
 
             png_bytes = await page.screenshot(type="png", full_page=False)
             await browser.close()
+            if len(png_bytes) > MAX_SCREENSHOT_BYTES:
+                return CaptureResponse(
+                    captured=False,
+                    status="failed",
+                    http_status=http_status,
+                    final_url=final_url,
+                    captured_at=datetime.now(timezone.utc).isoformat(),
+                    error=f"Screenshot exceeded 5 MiB size limit ({len(png_bytes)} bytes).",
+                )
 
             encoded = base64.b64encode(png_bytes).decode("ascii")
             is_error_render = nav_error is not None or (http_status is not None and http_status >= 400)
