@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import { captureIncidentScreenshot } from "../_shared/screenshot.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -71,9 +72,114 @@ Deno.serve(async (req: Request) => {
       .maybeSingle();
     const isAdmin = (callerProfile as { role?: string } | null)?.role === "admin";
 
-    const body = await req.json() as { alert_id?: unknown; mode?: unknown };
+    const body = await req.json() as { alert_id?: unknown; incident_id?: unknown; mode?: unknown };
+    const mode = body?.mode === "sync_status"
+      ? "sync_status"
+      : body?.mode === "capture_screenshot"
+      ? "capture_screenshot"
+      : "retry";
+    const nowIso = new Date().toISOString();
+
+    if (mode === "capture_screenshot") {
+      const incidentId = typeof body?.incident_id === "string" ? body.incident_id.trim() : "";
+      if (!incidentId) {
+        return jsonResponse({ ok: false, error: "incident_id is required." }, 400);
+      }
+
+      const { data: incRow, error: incErr } = await adminClient
+        .from("monitoring_incidents")
+        .select("*")
+        .eq("id", incidentId)
+        .maybeSingle();
+      if (incErr) throw incErr;
+      if (!incRow) {
+        return jsonResponse({ ok: false, error: "Incident record not found." }, 404);
+      }
+
+      const inc = incRow as {
+        id: string;
+        user_id: string | null;
+        domain_id: string | null;
+        domain_name: string;
+        incident_ref: string;
+        http_status: number | null;
+      };
+      if (!isAdmin && inc.user_id !== caller.id) {
+        return jsonResponse({ ok: false, error: "Forbidden: cannot access another user's incident." }, 403);
+      }
+
+      let domainUrl = `https://${inc.domain_name}`;
+      if (inc.domain_id) {
+        const { data: domRow } = await adminClient
+          .from("domains")
+          .select("url")
+          .eq("id", inc.domain_id)
+          .maybeSingle();
+        const u = (domRow as { url?: string } | null)?.url;
+        if (u) domainUrl = u;
+      }
+
+      const shot = await captureIncidentScreenshot(adminClient, {
+        domainUrl,
+        domainName: inc.domain_name,
+        ownerId: inc.user_id,
+        incidentRef: inc.incident_ref,
+        targetHttpStatus: inc.http_status,
+      });
+
+      const patch = {
+        screenshot_provider: shot.provider,
+        screenshot_requested_at: shot.requestedAt,
+        screenshot_completed_at: shot.completedAt,
+        screenshot_status: shot.status,
+        screenshot_path: shot.path,
+        screenshot_captured_at: shot.path ? shot.completedAt : null,
+        screenshot_error: shot.error,
+        ...(shot.path
+          ? { last_good_screenshot_path: shot.path, last_good_screenshot_at: shot.completedAt }
+          : {}),
+        updated_at: new Date().toISOString(),
+      };
+
+      const { data: updatedInc } = await adminClient
+        .from("monitoring_incidents")
+        .update(patch)
+        .eq("id", inc.id)
+        .select("*")
+        .maybeSingle();
+
+      if (inc.user_id) {
+        await adminClient.from("incident_events").insert({
+          user_id: inc.user_id,
+          domain_id: inc.domain_id,
+          domain_name: inc.domain_name,
+          incident_id: inc.id,
+          incident_ref: inc.incident_ref,
+          event_type: shot.path ? "screenshot_captured" : "screenshot_failed",
+          title: shot.path
+            ? `On-demand screenshot captured via ${shot.provider} (${shot.status})`
+            : `On-demand screenshot ${shot.status} (${shot.provider}): ${shot.error ?? "Unavailable"}`,
+          details: {
+            screenshot_provider: shot.provider,
+            screenshot_status: shot.status,
+            screenshot_path: shot.path,
+            error: shot.error,
+          },
+        });
+      }
+
+      return jsonResponse({
+        ok: Boolean(shot.path),
+        screenshot_status: shot.status,
+        screenshot_provider: shot.provider,
+        screenshot_path: shot.path,
+        signed_url: shot.signedUrl,
+        incident: updatedInc ?? { ...incRow, ...patch },
+        error: shot.error,
+      });
+    }
+
     const alertId = typeof body?.alert_id === "string" ? body.alert_id.trim() : "";
-    const mode = body?.mode === "sync_status" ? "sync_status" : "retry";
     if (!alertId) {
       return jsonResponse({ ok: false, error: "alert_id is required." }, 400);
     }
@@ -110,7 +216,6 @@ Deno.serve(async (req: Request) => {
     }
 
     const resendKey = Deno.env.get("RESEND_API_KEY")?.trim();
-    const nowIso = new Date().toISOString();
 
     if (mode === "sync_status") {
       if (!alert.provider_message_id || !resendKey) {

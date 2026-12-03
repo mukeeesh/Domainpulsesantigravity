@@ -1112,6 +1112,38 @@ export async function retryEmailAlert(alertId: string, mode: 'retry' | 'sync_sta
   };
 }
 
+export interface CaptureIncidentScreenshotResult {
+  ok: boolean;
+  screenshot_status: MonitoringIncident['screenshot_status'];
+  screenshot_provider: string | null;
+  screenshot_path: string | null;
+  signed_url: string | null;
+  incident: MonitoringIncident | null;
+  error: string | null;
+}
+
+export async function captureIncidentScreenshotNow(incidentId: string): Promise<CaptureIncidentScreenshotResult> {
+  const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/retry-email-alert`;
+  const response = await fetchEdgeWithAuth(url, {
+    method: 'POST',
+    body: JSON.stringify({ incident_id: incidentId, mode: 'capture_screenshot' }),
+    timeoutMs: 30000,
+  }, true, 0);
+  const json = await response.json().catch(() => ({})) as Partial<CaptureIncidentScreenshotResult>;
+  if (!response.ok && !json.screenshot_status) {
+    throw new Error(json.error || `Screenshot capture failed (HTTP ${response.status})`);
+  }
+  return {
+    ok: !!json.ok,
+    screenshot_status: json.screenshot_status ?? 'failed',
+    screenshot_provider: json.screenshot_provider ?? null,
+    screenshot_path: json.screenshot_path ?? null,
+    signed_url: json.signed_url ?? null,
+    incident: json.incident ?? null,
+    error: json.error ?? null,
+  };
+}
+
 export async function scanCves(domain: Domain): Promise<{ found: number }> {
   const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/cve-scan`;
   const response = await fetchEdgeWithAuth(url, {

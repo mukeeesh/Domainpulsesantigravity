@@ -14,6 +14,7 @@ import {
   saveAlertSettings,
   sendTestAlertEmail,
   retryEmailAlert,
+  captureIncidentScreenshotNow,
 } from '@/lib/api';
 import type { DomainStatusTransition, EmailAlert, EmailDeliveryStatus, MonitoringIncident, IncidentEvent } from '@/lib/supabase';
 import { useApp } from '@/lib/theme';
@@ -201,6 +202,7 @@ export function EmailAlertsDashboard({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [retryingAlertId, setRetryingAlertId] = useState<string | null>(null);
+  const [retryingScreenshotId, setRetryingScreenshotId] = useState<string | null>(null);
   const [selectedIncident, setSelectedIncident] = useState<MonitoringIncident | null>(null);
   const [previewUrl, setPreviewUrl] = useState<{ url: string; title: string; filename: string } | null>(null);
 
@@ -329,6 +331,37 @@ export function EmailAlertsDashboard({
       setConfigAck({ ok: false, text: err instanceof Error ? err.message : 'Action failed' });
     } finally {
       setRetryingAlertId(null);
+    }
+  };
+
+  const handleCaptureScreenshot = async (inc: MonitoringIncident) => {
+    setRetryingScreenshotId(inc.id);
+    setConfigAck(null);
+    try {
+      const res = await captureIncidentScreenshotNow(inc.id);
+      if (res.incident) {
+        setIncidents((prev) => prev.map((row) => (row.id === inc.id ? res.incident! : row)));
+        setSelectedIncident((prev) => (prev?.id === inc.id ? res.incident! : prev));
+      }
+      if (res.signed_url && res.screenshot_path) {
+        setSignedUrls((prev) => ({ ...prev, [res.screenshot_path!]: res.signed_url! }));
+      }
+      await loadAll();
+      if (res.ok) {
+        setConfigAck({
+          ok: true,
+          text: `Screenshot captured via ${res.screenshot_provider ?? 'ScreenshotOne'} for ${inc.domain_name} (${inc.incident_ref}).`,
+        });
+      } else {
+        setConfigAck({
+          ok: false,
+          text: res.error ?? `Screenshot capture returned status: ${res.screenshot_status}.`,
+        });
+      }
+    } catch (err) {
+      setConfigAck({ ok: false, text: err instanceof Error ? err.message : 'Screenshot capture failed' });
+    } finally {
+      setRetryingScreenshotId(null);
     }
   };
 
@@ -696,9 +729,24 @@ export function EmailAlertsDashboard({
                   </div>
                 </div>
               ) : (
-                <div className="rounded-xl border border-amber-500/20 dark:bg-slate-950/60 bg-amber-50/40 p-4 text-xs dark:text-slate-300 text-slate-700 space-y-1">
-                  <div className="font-semibold text-amber-400">
-                    Screenshot Capture Failed ({inc.screenshot_status})
+                <div className="rounded-xl border border-amber-500/20 dark:bg-slate-950/60 bg-amber-50/40 p-4 text-xs dark:text-slate-300 text-slate-700 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-amber-400">
+                      Screenshot Capture Failed ({inc.screenshot_status})
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCaptureScreenshot(inc)}
+                      disabled={retryingScreenshotId === inc.id}
+                      className="inline-flex items-center gap-1 rounded-lg bg-primary-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+                    >
+                      {retryingScreenshotId === inc.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Camera className="h-3 w-3" />
+                      )}
+                      {retryingScreenshotId === inc.id ? 'Capturing...' : 'Capture Screenshot'}
+                    </button>
                   </div>
                   <p>{formatScreenshotFailureText(inc.screenshot_error)}</p>
                   <p className="text-[11px] dark:text-slate-500 text-slate-500">
@@ -1126,6 +1174,8 @@ export function EmailAlertsDashboard({
               ? signedUrls[selectedIncident.last_good_screenshot_path] ?? null
               : null
           }
+          capturingScreenshot={retryingScreenshotId === selectedIncident.id}
+          onCaptureScreenshot={() => void handleCaptureScreenshot(selectedIncident)}
           onClose={() => setSelectedIncident(null)}
         />
       )}
@@ -1214,11 +1264,15 @@ function IncidentDetailModal({
   incident,
   adminMode,
   signedUrl,
+  capturingScreenshot,
+  onCaptureScreenshot,
   onClose,
 }: {
   incident: MonitoringIncident;
   adminMode: boolean;
   signedUrl: string | null;
+  capturingScreenshot: boolean;
+  onCaptureScreenshot: () => void;
   onClose: () => void;
 }) {
   const { timeZone } = useApp();
@@ -1232,7 +1286,7 @@ function IncidentDetailModal({
       .catch(() => { /* ignore */ })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [incident.id, adminMode]);
+  }, [incident.id, adminMode, incident.screenshot_completed_at]);
 
   return (
     <div
@@ -1335,10 +1389,27 @@ function IncidentDetailModal({
           </div>
 
           <div>
-            <h4 className="mb-2 flex items-center gap-1.5 text-sm font-semibold dark:text-white text-slate-900">
-              <Camera className="h-4 w-4 text-primary-400" />
-              Screenshot Evidence
-            </h4>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <h4 className="flex items-center gap-1.5 text-sm font-semibold dark:text-white text-slate-900">
+                <Camera className="h-4 w-4 text-primary-400" />
+                Screenshot Evidence
+              </h4>
+              {!signedUrl && (
+                <button
+                  type="button"
+                  onClick={onCaptureScreenshot}
+                  disabled={capturingScreenshot}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+                >
+                  {capturingScreenshot ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Camera className="h-3.5 w-3.5" />
+                  )}
+                  {capturingScreenshot ? 'Capturing Screenshot...' : 'Capture Screenshot'}
+                </button>
+              )}
+            </div>
             {signedUrl ? (
               <div className="space-y-2">
                 {!incident.screenshot_path && incident.last_good_screenshot_path && (

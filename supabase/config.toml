@@ -37,3 +37,7 @@ entrypoint = "./functions/admin-apivoid-config/index.ts"
 [functions.admin-screenshot-config]
 verify_jwt = false
 entrypoint = "./functions/admin-screenshot-config/index.ts"
+
+[functions.retry-email-alert]
+verify_jwt = false
+entrypoint = "./functions/retry-email-alert/index.ts"
