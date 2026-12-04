@@ -1,5 +1,6 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 import { captureIncidentScreenshot } from "../_shared/screenshot.ts";
+import { sendViaResend } from "../_shared/resend.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -147,6 +148,19 @@ Deno.serve(async (req: Request) => {
         .eq("id", inc.id)
         .select("*")
         .maybeSingle();
+
+      if (inc.domain_id) {
+        await adminClient
+          .from("domains")
+          .update({
+            ...(shot.path ? { latest_screenshot_path: shot.path } : {}),
+            latest_screenshot_at: shot.completedAt,
+            latest_screenshot_status: shot.status,
+            latest_screenshot_event: "manual",
+            latest_screenshot_error: shot.error,
+          })
+          .eq("id", inc.domain_id);
+      }
 
       if (inc.user_id) {
         await adminClient.from("incident_events").insert({

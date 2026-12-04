@@ -5,7 +5,7 @@ import type { Domain, DomainIntel } from '@/lib/supabase';
 import { fetchDomainIntel, lookupDomainIntel } from '@/lib/api';
 import { formatRelativeTime, formatResponseTime, formatTimestampShort } from '@/lib/format';
 import { deriveSslDisplayState } from '@/lib/sslDisplay';
-import { deriveDomainMonitorPresentation } from '@/lib/domainStatus';
+import { deriveDomainMonitorPresentation, getHttpStatusBadgeStyle } from '@/lib/domainStatus';
 import { useApp } from '@/lib/theme';
 import { ReputationBadgeBadge, ReputationReportModal } from './ReputationBadge';
 import { deriveReputationBadge } from '@/lib/reputation';
@@ -199,7 +199,9 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
             <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-slate-500">
               <span className={monitor.text}>{monitor.label}</span>
               {monitor.httpLabel && (
-                <span className={monitor.isHealthy ? 'text-slate-500' : 'font-medium text-amber-400'}>· {monitor.httpLabel}</span>
+                <span className={`font-semibold ${getHttpStatusBadgeStyle(domain.last_status_code).textClass}`}>
+                  · {monitor.httpLabel}
+                </span>
               )}
             </div>
           </div>

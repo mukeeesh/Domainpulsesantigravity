@@ -305,3 +305,37 @@ export function deriveDomainMonitorPresentation(
     diagnosticNote: null,
   };
 }
+
+export function getHttpStatusBadgeStyle(code: number | null | undefined): {
+  pillClass: string;
+  textClass: string;
+} {
+  if (code === null || code === undefined) {
+    return {
+      pillClass: 'bg-slate-500/15 text-slate-600 dark:text-slate-400 ring-slate-500/30',
+      textClass: 'text-slate-500 dark:text-slate-400',
+    };
+  }
+  if (code >= 200 && code < 300) {
+    return {
+      pillClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 ring-emerald-500/35',
+      textClass: 'text-emerald-600 dark:text-emerald-400',
+    };
+  }
+  if (code >= 300 && code < 400) {
+    return {
+      pillClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-400 ring-sky-500/35',
+      textClass: 'text-sky-600 dark:text-sky-400',
+    };
+  }
+  if (code >= 400) {
+    return {
+      pillClass: 'bg-red-700/15 text-red-700 dark:text-red-500 ring-red-600/35',
+      textClass: 'text-red-700 dark:text-red-500',
+    };
+  }
+  return {
+    pillClass: 'bg-slate-500/15 text-slate-600 dark:text-slate-400 ring-slate-500/30',
+    textClass: 'text-slate-500 dark:text-slate-400',
+  };
+}

@@ -10,6 +10,7 @@ import { useApp, type TimeZoneOption } from '@/lib/theme';
 import { formatTimestamp, formatTimestampShort } from '@/lib/format';
 import { ReputationBadgeBadge, ReputationReportModal } from './ReputationBadge';
 import { deriveReputationBadge, deriveThreatIndicators } from '@/lib/reputation';
+import { getHttpStatusBadgeStyle } from '@/lib/domainStatus';
 
 interface DomainIntelPanelProps {
   domain: Domain;
@@ -922,7 +923,19 @@ function PreviewTab({ data, domainName }: { data: DomainIntel['site_preview']; d
           <img src={data.og_image} alt="Site preview" className="max-h-48 w-full object-cover" onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }} />
         </div>
       )}
-      <DataRow icon={<Eye className="h-3.5 w-3.5" />} label="Status" value={data.status_code ? `HTTP ${data.status_code}` : '—'} />
+      <DataRow
+        icon={<Eye className="h-3.5 w-3.5" />}
+        label="Status"
+        value={
+          data.status_code ? (
+            <span className={`font-mono font-semibold ${getHttpStatusBadgeStyle(data.status_code).textClass}`}>
+              HTTP {data.status_code}
+            </span>
+          ) : (
+            '—'
+          )
+        }
+      />
       <DataRow icon={<FileText className="h-3.5 w-3.5" />} label="Title" value={data.title ?? data.og_title} />
       {data.description && <p className="text-sm text-slate-300">{data.description}</p>}
       {data.og_description && !data.description && <p className="text-sm text-slate-300">{data.og_description}</p>}

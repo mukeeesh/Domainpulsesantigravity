@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import { inspectResendConfiguration, sendViaResend } from "../_shared/resend.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -6,29 +7,17 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
 };
 
-interface ResendError {
-  message?: string;
-}
-
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
 
   try {
-    const resendKey = Deno.env.get("RESEND_API_KEY");
-    if (!resendKey) {
-      return new Response(
-        JSON.stringify({ sent: false, error: "Email service is not configured (missing RESEND_API_KEY)" }),
-        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-      );
-    }
-
     const authHeader = req.headers.get("Authorization") ?? "";
     const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     if (!token) {
       return new Response(
-        JSON.stringify({ sent: false, error: "Please sign in again to test your alert email." }),
+        JSON.stringify({ sent: false, error: "Please sign in again to inspect or test alert email." }),
         { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
@@ -62,18 +51,53 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    let reqBody: { mode?: unknown; email?: unknown; domain_id?: unknown } = {};
+    try {
+      const raw = await req.text();
+      if (raw) reqBody = JSON.parse(raw) as { mode?: unknown; email?: unknown; domain_id?: unknown };
+    } catch { /* empty body allowed */ }
+
+    const mode = reqBody.mode === "config_status" ? "config_status" : "send_test";
+    const diag = await inspectResendConfiguration(admin);
+
+    if (mode === "config_status") {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          provider: diag.provider,
+          api_key_configured: diag.apiKeyConfigured,
+          webhook_secret_configured: diag.webhookSecretConfigured,
+          sender_email: diag.fromEmail,
+          sender_domain: diag.senderDomain,
+          using_default_onboarding: diag.usingDefaultOnboarding,
+          domain_verified: diag.domainVerified,
+          domain_status: diag.domainStatus,
+          domains: diag.domains,
+          diagnostic_error: diag.diagnosticError,
+          webhook_url: `${supabaseUrl}/functions/v1/resend-webhook`,
+        }),
+        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
+
+    if (!diag.apiKeyConfigured) {
+      return new Response(
+        JSON.stringify({
+          sent: false,
+          delivery_status: "not_configured",
+          sender_email: diag.fromEmail,
+          error: "Email service is not configured (missing RESEND_API_KEY).",
+        }),
+        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
+
     const userClient = anonKey
       ? createClient(supabaseUrl, anonKey, {
           global: { headers: { Authorization: `Bearer ${token}` } },
           auth: { autoRefreshToken: false, persistSession: false },
         })
       : admin;
-
-    let reqBody: { email?: unknown; domain_id?: unknown } = {};
-    try {
-      const raw = await req.text();
-      if (raw) reqBody = JSON.parse(raw) as { email?: unknown; domain_id?: unknown };
-    } catch { /* empty body allowed */ }
 
     const domainId = typeof reqBody.domain_id === "string" && reqBody.domain_id.trim()
       ? reqBody.domain_id.trim()
@@ -124,7 +148,7 @@ Deno.serve(async (req: Request) => {
 
     if (!recipient) {
       return new Response(
-        JSON.stringify({ sent: false, delivery_status: "not_configured", error: "No alert email is saved yet" }),
+        JSON.stringify({ sent: false, delivery_status: "not_configured", sender_email: diag.fromEmail, error: "No alert email is saved yet" }),
         { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
@@ -133,61 +157,22 @@ Deno.serve(async (req: Request) => {
       ? `<strong>${domainName}</strong>`
       : "your monitored domains in this console";
 
-    const resp = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${resendKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        from: Deno.env.get("RESEND_FROM_EMAIL") ?? "Domain Monitor <onboarding@resend.dev>",
-        to: [recipient],
-        subject,
-        html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px">
-          <h2 style="color:#0f172a">Alert email confirmed</h2>
-          <p style="color:#334155;font-size:14px;line-height:1.6">
-            Uptime alerts and brand abuse findings for ${scopeLabel}
-            will be sent to <strong>${recipient}</strong>.
-          </p>
-          <p style="color:#64748b;font-size:12px">
-            You received this because the address was saved in your Domain Monitor console.
-          </p>
-        </div>`,
-      }),
-      signal: AbortSignal.timeout(10000),
+    const sendRes = await sendViaResend({
+      to: [recipient],
+      subject,
+      html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px">
+        <h2 style="color:#0f172a">Alert email confirmed</h2>
+        <p style="color:#334155;font-size:14px;line-height:1.6">
+          Uptime alerts and brand abuse findings for ${scopeLabel}
+          will be sent to <strong>${recipient}</strong>.
+        </p>
+        <p style="color:#64748b;font-size:12px">
+          You received this because the address was saved in your Domain Monitor console.
+        </p>
+      </div>`,
     });
 
-    if (!resp.ok) {
-      const text = await resp.text();
-      let reason = `Email API error ${resp.status}`;
-      try {
-        const errJson = JSON.parse(text) as ResendError;
-        if (errJson?.message) reason += `: ${errJson.message}`;
-      } catch { /* keep base reason */ }
-      if (resp.status === 403) {
-        reason += " — the email provider only delivers to your own account address until a sending domain is verified at resend.com/domains";
-      }
-      await admin.from("email_alerts").insert({
-        user_id: user.id,
-        domain_id: domainId,
-        domain_name: domainName,
-        alert_type: "test_email",
-        subject,
-        recipient,
-        provider: "resend",
-        sent_ok: false,
-        delivery_status: "failed",
-        last_attempt_at: new Date().toISOString(),
-        error: reason,
-      });
-      return new Response(
-        JSON.stringify({ sent: false, delivery_status: "failed", error: reason }),
-        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-      );
-    }
-
-    let messageId: string | null = null;
-    try {
-      const okJson = await resp.json() as { id?: string };
-      messageId = okJson?.id ?? null;
-    } catch { /* ignore */ }
+    const nowIso = new Date().toISOString();
 
     await admin.from("email_alerts").insert({
       user_id: user.id,
@@ -196,16 +181,42 @@ Deno.serve(async (req: Request) => {
       alert_type: "test_email",
       subject,
       recipient,
+      sender_email: sendRes.fromEmail,
       provider: "resend",
-      provider_message_id: messageId,
-      sent_ok: true,
-      delivery_status: "accepted",
-      last_attempt_at: new Date().toISOString(),
-      error: null,
+      provider_message_id: sendRes.messageId,
+      provider_response: sendRes.providerResponse,
+      sent_ok: sendRes.accepted,
+      delivery_status: sendRes.status,
+      permanent_failure: sendRes.permanentFailure,
+      accepted_at: sendRes.accepted ? nowIso : null,
+      failed_at: !sendRes.accepted ? nowIso : null,
+      last_attempt_at: nowIso,
+      error: sendRes.error,
     });
 
+    await admin.from("email_provider_config").upsert(
+      {
+        id: 1,
+        ...(sendRes.accepted
+          ? { last_accepted_at: nowIso, last_error: null }
+          : { last_failed_at: nowIso, last_error: sendRes.error }),
+        updated_at: nowIso,
+      },
+      { onConflict: "id" },
+    );
+
     return new Response(
-      JSON.stringify({ sent: true, delivery_status: "accepted", provider_message_id: messageId, recipient, error: null }),
+      JSON.stringify({
+        sent: sendRes.accepted,
+        delivery_status: sendRes.status,
+        provider: "resend",
+        sender_email: sendRes.fromEmail,
+        recipient,
+        provider_message_id: sendRes.messageId,
+        provider_response: sendRes.providerResponse,
+        permanent_failure: sendRes.permanentFailure,
+        error: sendRes.error,
+      }),
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
     );
   } catch (err) {

@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import { sendViaResend } from "../_shared/resend.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -102,32 +103,20 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const resp = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${resendKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        from: Deno.env.get("RESEND_FROM_EMAIL") ?? "Domain Monitor <onboarding@resend.dev>",
-        to,
-        subject,
-        html,
-      }),
-      signal: AbortSignal.timeout(10000),
+    const sendRes = await sendViaResend({
+      to,
+      subject,
+      html,
     });
 
-    if (!resp.ok) {
-      const text = await resp.text();
-      let reason = `Email API error ${resp.status}`;
-      try {
-        const errJson = JSON.parse(text) as { message?: string };
-        if (errJson?.message) reason += `: ${errJson.message}`;
-      } catch { /* keep base reason */ }
-      return new Response(JSON.stringify({ sent: false, error: reason }), {
+    if (!sendRes.accepted) {
+      return new Response(JSON.stringify({ sent: false, error: sendRes.error }), {
         status: 200,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
 
-    return new Response(JSON.stringify({ sent: true, to, error: null }), {
+    return new Response(JSON.stringify({ sent: true, to, message_id: sendRes.messageId, error: null }), {
       status: 200,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });

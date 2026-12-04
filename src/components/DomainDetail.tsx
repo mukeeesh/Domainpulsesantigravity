@@ -8,7 +8,7 @@ import { ReputationBadgeBadge, ReputationReportModal } from '@/components/Reputa
 import { deriveReputationBadge } from '@/lib/reputation';
 import { formatRelativeTime, formatResponseTime, getUptimePercentage, formatTimestampShort, computeDowntimePeriods, formatDuration } from '@/lib/format';
 import { deriveSslDisplayState } from '@/lib/sslDisplay';
-import { deriveDomainMonitorPresentation } from '@/lib/domainStatus';
+import { deriveDomainMonitorPresentation, getHttpStatusBadgeStyle } from '@/lib/domainStatus';
 import { useApp } from '@/lib/theme';
 
 interface DomainDetailProps {
@@ -285,7 +285,8 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
             <MetricTile
               icon={<Server className="h-4 w-4" />}
               label="Status Code"
-              value={domain.last_status_code?.toString() ?? '—'}
+              value={domain.last_status_code ? `HTTP ${domain.last_status_code}` : '—'}
+              valueColor={getHttpStatusBadgeStyle(domain.last_status_code).textClass}
             />
             <MetricTile
               icon={<ShieldCheck className="h-4 w-4" />}
@@ -382,7 +383,13 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
                         <div className="flex items-center gap-2 text-sm text-white">
                           <span className="font-medium">{check.status.toUpperCase()}</span>
                           {check.status_code && (
-                            <span className="text-xs text-slate-500">HTTP {check.status_code}</span>
+                            <span
+                              className={`font-mono text-xs font-semibold ${
+                                getHttpStatusBadgeStyle(check.status_code).textClass
+                              }`}
+                            >
+                              HTTP {check.status_code}
+                            </span>
                           )}
                         </div>
                         {check.error && (

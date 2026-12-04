@@ -19,6 +19,7 @@ import {
 import type { DomainStatusTransition, EmailAlert, EmailDeliveryStatus, MonitoringIncident, IncidentEvent } from '@/lib/supabase';
 import { useApp } from '@/lib/theme';
 import { formatDuration, formatTimestamp } from '@/lib/format';
+import { getHttpStatusBadgeStyle } from '@/lib/domainStatus';
 
 type SectionTab = 'overview' | 'incidents' | 'screenshots' | 'notifications' | 'history';
 type CategoryFilter = 'all' | 'downtime' | 'recovery' | 'additions' | 'threat' | 'ssl' | 'failed';
@@ -590,8 +591,14 @@ export function EmailAlertsDashboard({
                       {endState}
                     </span>
                   </td>
-                  <td className="px-4 py-3 font-mono text-xs dark:text-slate-300 text-slate-700 whitespace-nowrap">
-                    {inc.previous_http_status !== null && inc.previous_http_status !== undefined ? `HTTP ${inc.previous_http_status}` : '—'}
+                  <td className="px-4 py-3 font-mono text-xs whitespace-nowrap">
+                    {inc.previous_http_status !== null && inc.previous_http_status !== undefined ? (
+                      <span className={`font-semibold ${getHttpStatusBadgeStyle(inc.previous_http_status).textClass}`}>
+                        HTTP {inc.previous_http_status}
+                      </span>
+                    ) : (
+                      <span className="dark:text-slate-400 text-slate-500">—</span>
+                    )}
                   </td>
                   <td className="px-4 py-3 text-xs max-w-[200px]">
                     <div

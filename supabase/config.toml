@@ -41,3 +41,7 @@ entrypoint = "./functions/admin-screenshot-config/index.ts"
 [functions.retry-email-alert]
 verify_jwt = false
 entrypoint = "./functions/retry-email-alert/index.ts"
+
+[functions.resend-webhook]
+verify_jwt = false
+entrypoint = "./functions/resend-webhook/index.ts"
