@@ -360,44 +360,42 @@ Deno.serve(async (req: Request) => {
       <p style="margin-top:16px"><a href="${incLink}" style="display:inline-block;background:#2563eb;color:#ffffff;padding:8px 14px;border-radius:8px;text-decoration:none;font-size:13px">View Incident Details</a></p>
     </div>`;
 
-    const sendResp = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${resendKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        from: Deno.env.get("RESEND_FROM_EMAIL") ?? "Domain Monitor <onboarding@resend.dev>",
-        to: [recipient],
-        subject,
-        html,
-      }),
-      signal: AbortSignal.timeout(10000),
+    const sendRes = await sendViaResend({
+      to: [recipient],
+      subject,
+      html,
     });
 
-    if (!sendResp.ok) {
-      const txt = await sendResp.text();
-      let reason = `Email API error ${sendResp.status}`;
-      try {
-        const parsed = JSON.parse(txt) as { message?: string };
-        if (parsed?.message) reason += `: ${parsed.message}`;
-      } catch { /* ignore */ }
+    if (!sendRes.accepted) {
       await adminClient
         .from("email_alerts")
         .update({
-          delivery_status: "failed",
+          delivery_status: sendRes.status,
           sent_ok: false,
           recipient,
+          sender_email: sendRes.fromEmail,
+          provider_response: sendRes.providerResponse,
+          permanent_failure: sendRes.permanentFailure,
+          failed_at: nowIso,
           retry_count: (alert.retry_count ?? 0) + 1,
           last_attempt_at: nowIso,
-          error: reason,
+          error: sendRes.error,
         })
         .eq("id", alert.id);
-      return jsonResponse({ ok: false, delivery_status: "failed", error: reason });
+      await adminClient
+        .from("email_provider_config")
+        .upsert({ id: 1, last_failed_at: nowIso, last_error: sendRes.error, updated_at: nowIso }, { onConflict: "id" });
+      return jsonResponse({
+        ok: false,
+        delivery_status: sendRes.status,
+        sender_email: sendRes.fromEmail,
+        provider_response: sendRes.providerResponse,
+        permanent_failure: sendRes.permanentFailure,
+        error: sendRes.error,
+      });
     }
 
-    let messageId: string | null = null;
-    try {
-      const okJson = await sendResp.json() as { id?: string };
-      messageId = okJson?.id ?? null;
-    } catch { /* ignore */ }
+    const messageId = sendRes.messageId;
 
     await adminClient
       .from("email_alerts")
@@ -405,12 +403,20 @@ Deno.serve(async (req: Request) => {
         delivery_status: "accepted",
         sent_ok: true,
         recipient,
+        sender_email: sendRes.fromEmail,
         provider_message_id: messageId,
+        provider_response: sendRes.providerResponse,
+        permanent_failure: false,
+        accepted_at: nowIso,
         retry_count: (alert.retry_count ?? 0) + 1,
         last_attempt_at: nowIso,
         error: null,
       })
       .eq("id", alert.id);
+
+    await adminClient
+      .from("email_provider_config")
+      .upsert({ id: 1, last_accepted_at: nowIso, last_error: null, updated_at: nowIso }, { onConflict: "id" });
 
     if (alert.incident_id) {
       const patch = alert.alert_type === "website_recovered"
@@ -435,7 +441,9 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({
       ok: true,
       delivery_status: "accepted",
+      sender_email: sendRes.fromEmail,
       provider_message_id: messageId,
+      provider_response: sendRes.providerResponse,
       recipient,
     });
   } catch (err) {

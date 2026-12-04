@@ -21,13 +21,72 @@
 - Single-row non-secret Resend status/verification table (`is_admin()` SELECT).
 */
 
--- 1. Domains latest screenshot metadata
+-- 1. Domains latest screenshot metadata + 3-layer monitoring + custom health check URL/headers
 ALTER TABLE public.domains
   ADD COLUMN IF NOT EXISTS latest_screenshot_path text,
   ADD COLUMN IF NOT EXISTS latest_screenshot_at timestamptz,
   ADD COLUMN IF NOT EXISTS latest_screenshot_status text,
   ADD COLUMN IF NOT EXISTS latest_screenshot_event text,
-  ADD COLUMN IF NOT EXISTS latest_screenshot_error text;
+  ADD COLUMN IF NOT EXISTS latest_screenshot_error text,
+  ADD COLUMN IF NOT EXISTS network_status text NOT NULL DEFAULT 'UNKNOWN',
+  ADD COLUMN IF NOT EXISTS http_status_label text NOT NULL DEFAULT 'UNKNOWN',
+  ADD COLUMN IF NOT EXISTS health_check_url text,
+  ADD COLUMN IF NOT EXISTS custom_headers jsonb;
+
+ALTER TABLE public.checks
+  ADD COLUMN IF NOT EXISTS network_status text,
+  ADD COLUMN IF NOT EXISTS http_status_label text;
+
+ALTER TABLE public.domain_status_transitions
+  DROP CONSTRAINT IF EXISTS domain_status_transitions_previous_status_check,
+  DROP CONSTRAINT IF EXISTS domain_status_transitions_new_status_check;
+
+ALTER TABLE public.domain_status_transitions
+  ADD CONSTRAINT domain_status_transitions_previous_status_check
+  CHECK (previous_status IN ('UP', 'DOWN', 'UNKNOWN', 'PAUSED', 'RECOVERED', 'REDIRECTED', 'RESTRICTED', 'DEGRADED', 'RATE_LIMITED', 'SERVER_ERROR', 'SSL_ERROR')),
+  ADD CONSTRAINT domain_status_transitions_new_status_check
+  CHECK (new_status IN ('UP', 'DOWN', 'UNKNOWN', 'PAUSED', 'RECOVERED', 'REDIRECTED', 'RESTRICTED', 'DEGRADED', 'RATE_LIMITED', 'SERVER_ERROR', 'SSL_ERROR'));
+
+-- Backfill network_status and http_status_label accurately for existing rows
+UPDATE public.domains
+SET
+  network_status = CASE
+    WHEN last_status_code IS NOT NULL AND last_status_code >= 200 AND last_status_code < 600 THEN 'ONLINE'
+    WHEN transport_status LIKE 'REACHABLE%' OR transport_status = 'SERVER_ERROR' THEN 'ONLINE'
+    WHEN last_status = 'up' THEN 'ONLINE'
+    WHEN last_status = 'down' THEN 'OFFLINE'
+    ELSE 'UNKNOWN'
+  END,
+  http_status_label = CASE
+    WHEN last_status_code BETWEEN 200 AND 299 THEN 'UP'
+    WHEN last_status_code BETWEEN 300 AND 399 THEN 'REDIRECTED'
+    WHEN last_status_code IN (401, 403) THEN 'RESTRICTED'
+    WHEN last_status_code = 429 THEN 'RATE_LIMITED'
+    WHEN last_status_code BETWEEN 400 AND 499 THEN 'DEGRADED'
+    WHEN last_status_code BETWEEN 500 AND 599 THEN 'SERVER_ERROR'
+    WHEN transport_status = 'TLS_ERROR' THEN 'SSL_ERROR'
+    WHEN last_status = 'down' THEN 'DOWN'
+    ELSE 'UNKNOWN'
+  END;
+
+UPDATE public.checks
+SET
+  network_status = CASE
+    WHEN status_code IS NOT NULL AND status_code >= 200 AND status_code < 600 THEN 'ONLINE'
+    WHEN status = 'up' THEN 'ONLINE'
+    ELSE 'OFFLINE'
+  END,
+  http_status_label = CASE
+    WHEN status_code BETWEEN 200 AND 299 THEN 'UP'
+    WHEN status_code BETWEEN 300 AND 399 THEN 'REDIRECTED'
+    WHEN status_code IN (401, 403) THEN 'RESTRICTED'
+    WHEN status_code = 429 THEN 'RATE_LIMITED'
+    WHEN status_code BETWEEN 400 AND 499 THEN 'DEGRADED'
+    WHEN status_code BETWEEN 500 AND 599 THEN 'SERVER_ERROR'
+    WHEN transport_status = 'TLS_ERROR' THEN 'SSL_ERROR'
+    ELSE 'DOWN'
+  END
+WHERE network_status IS NULL OR http_status_label IS NULL;
 
 -- 2. Monitoring incidents recovery screenshot metadata
 ALTER TABLE public.monitoring_incidents

@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
-import { X, Trash2, ExternalLink, Clock, Server, ShieldCheck, Activity, Bug, Loader2, RefreshCw, FileSpreadsheet, FileText as FileTextIcon, ShieldOff, Tag, Mail, CheckCircle2, AlertCircle } from 'lucide-react';
+import { X, Trash2, ExternalLink, Clock, Server, ShieldCheck, Activity, Bug, Loader2, RefreshCw, FileSpreadsheet, FileText as FileTextIcon, ShieldOff, Tag, Mail, CheckCircle2, AlertCircle, Wifi, WifiOff, Camera, SlidersHorizontal } from 'lucide-react';
 import type { Domain, Check, CveFinding, DomainIntel } from '@/lib/supabase';
-import { fetchDomainChecks, fetchCveFindings, scanCves, fetchDomainIntel, lookupDomainIntel, updateDomainAlertEmail, getAlertEmail, sendTestAlertEmail, userFacingError } from '@/lib/api';
+import { fetchDomainChecks, fetchCveFindings, scanCves, fetchDomainIntel, lookupDomainIntel, updateDomainAlertEmail, updateDomainMonitorConfig, getAlertEmail, sendTestAlertEmail, getIncidentScreenshotSignedUrl, userFacingError } from '@/lib/api';
 import { buildCveRows, rowsToCsv, rowsToXlsx, downloadFile } from '@/lib/cveExport';
 import { DomainIntelPanel } from '@/components/DomainIntelPanel';
 import { ReputationBadgeBadge, ReputationReportModal } from '@/components/ReputationBadge';
 import { deriveReputationBadge } from '@/lib/reputation';
-import { formatRelativeTime, formatResponseTime, getUptimePercentage, formatTimestampShort, computeDowntimePeriods, formatDuration } from '@/lib/format';
+import { formatRelativeTime, formatResponseTime, formatTimestampShort, computeDowntimePeriods, formatDuration } from '@/lib/format';
 import { deriveSslDisplayState } from '@/lib/sslDisplay';
-import { deriveDomainMonitorPresentation, getHttpStatusBadgeStyle } from '@/lib/domainStatus';
+import { computeLayerUptimeMetrics, deriveDomainMonitorPresentation, getHttpStatusBadgeStyle } from '@/lib/domainStatus';
 import { useApp } from '@/lib/theme';
 
 interface DomainDetailProps {
@@ -36,13 +36,69 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
   const [emailSaved, setEmailSaved] = useState(false);
   const [emailDirty, setEmailDirty] = useState(false);
   const [emailAck, setEmailAck] = useState<{ ok: boolean; text: string } | null>(null);
+  const [latestShotUrl, setLatestShotUrl] = useState<string | null>(null);
+  const [showMonitorCfg, setShowMonitorCfg] = useState(false);
+  const [healthCheckUrlDraft, setHealthCheckUrlDraft] = useState(domain.health_check_url ?? '');
+  const [customHeadersDraft, setCustomHeadersDraft] = useState(() =>
+    domain.custom_headers ? JSON.stringify(domain.custom_headers, null, 2) : '',
+  );
+  const [cfgSaving, setCfgSaving] = useState(false);
+  const [cfgAck, setCfgAck] = useState<{ ok: boolean; text: string } | null>(null);
   const { timeZone, profile } = useApp();
 
   useEffect(() => {
     setDomainEmailDraft(domain.alert_email ?? '');
     setEmailDirty(false);
     setEmailAck(null);
-  }, [domain.id, domain.alert_email]);
+    setHealthCheckUrlDraft(domain.health_check_url ?? '');
+    setCustomHeadersDraft(domain.custom_headers ? JSON.stringify(domain.custom_headers, null, 2) : '');
+    setCfgAck(null);
+  }, [domain.id, domain.alert_email, domain.health_check_url, domain.custom_headers]);
+
+  useEffect(() => {
+    let active = true;
+    const p = domain.latest_screenshot_path?.trim();
+    if (!p) {
+      setLatestShotUrl(null);
+      return;
+    }
+    (async () => {
+      try {
+        const url = await getIncidentScreenshotSignedUrl(p);
+        if (active) setLatestShotUrl(url);
+      } catch {
+        if (active) setLatestShotUrl(null);
+      }
+    })();
+    return () => { active = false; };
+  }, [domain.id, domain.latest_screenshot_path]);
+
+  const handleSaveMonitorConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCfgSaving(true);
+    setCfgAck(null);
+    try {
+      let parsedHeaders: Record<string, string> | null = null;
+      const rawHeaders = customHeadersDraft.trim();
+      if (rawHeaders) {
+        const obj = JSON.parse(rawHeaders);
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+          throw new Error('Custom headers must be a JSON object, e.g. {"Accept": "text/html"}');
+        }
+        parsedHeaders = obj as Record<string, string>;
+      }
+      const updated = await updateDomainMonitorConfig(domain.id, {
+        health_check_url: healthCheckUrlDraft.trim() || null,
+        custom_headers: parsedHeaders,
+      });
+      onDomainUpdated?.(updated);
+      setCfgAck({ ok: true, text: 'Health-check URL and request headers saved.' });
+    } catch (err) {
+      setCfgAck({ ok: false, text: err instanceof Error ? err.message : 'Failed to save monitoring configuration' });
+    } finally {
+      setCfgSaving(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -181,7 +237,7 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
     [domain, headerParked, headerForSale],
   );
 
-  const uptime = useMemo(() => getUptimePercentage(checks), [checks]);
+  const layerMetrics = useMemo(() => computeLayerUptimeMetrics(checks), [checks]);
   const sslState = useMemo(
     () => deriveSslDisplayState(domain, headerIntel, { loading: repScanning, error: repScanError, timeZone }),
     [domain, headerIntel, repScanning, repScanError, timeZone],
@@ -256,7 +312,7 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
 
         <div className="p-6">
           {monitor.diagnosticNote && (
-            <div className={`mb-6 flex items-start gap-3 rounded-xl border px-4 py-3 ${
+            <div className={`mb-5 flex items-start gap-3 rounded-xl border px-4 py-3 ${
               monitor.isOffline
                 ? 'border-error-500/30 bg-error-500/10'
                 : 'border-amber-500/30 bg-amber-500/10'
@@ -264,33 +320,70 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
               <AlertCircle className={`mt-0.5 h-5 w-5 shrink-0 ${monitor.isOffline ? 'text-error-400' : 'text-amber-400'}`} />
               <div>
                 <p className={`text-sm font-semibold ${monitor.isOffline ? 'text-error-400' : 'text-amber-300'}`}>
-                  {monitor.label}{monitor.httpLabel ? ` (${monitor.httpLabel})` : ''} · Health: {monitor.healthStatus}
+                  Network Status: {monitor.networkStatus} · HTTP Status: {monitor.httpStatusLabel}
+                  {monitor.httpLabel ? ` (${monitor.httpLabel})` : ''}
                 </p>
                 <p className="mt-1 text-xs text-slate-300">{monitor.diagnosticNote}</p>
               </div>
             </div>
           )}
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+
+          {/* 3-Layer Real-Time Diagnostics Bar */}
+          <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
             <MetricTile
-              icon={<Activity className="h-4 w-4" />}
-              label="Uptime"
-              value={`${uptime}%`}
-              valueColor={uptime >= 95 ? 'text-accent-400' : uptime >= 80 ? 'text-warning-400' : 'text-error-400'}
-            />
-            <MetricTile
-              icon={<Clock className="h-4 w-4" />}
-              label="Avg Response"
-              value={formatResponseTime(avgResponseTime)}
+              icon={monitor.networkStatus === 'OFFLINE' ? <WifiOff className="h-4 w-4 text-error-400" /> : <Wifi className="h-4 w-4 text-accent-400" />}
+              label="Network Status"
+              value={monitor.networkStatus}
+              valueColor={
+                monitor.networkStatus === 'ONLINE'
+                  ? 'text-accent-400'
+                  : monitor.networkStatus === 'OFFLINE'
+                  ? 'text-error-400'
+                  : 'text-slate-400'
+              }
             />
             <MetricTile
               icon={<Server className="h-4 w-4" />}
-              label="Status Code"
-              value={domain.last_status_code ? `HTTP ${domain.last_status_code}` : '—'}
+              label="HTTP Status"
+              value={domain.last_status_code ? `${monitor.httpStatusLabel} (${domain.last_status_code})` : monitor.httpStatusLabel}
               valueColor={getHttpStatusBadgeStyle(domain.last_status_code).textClass}
             />
             <MetricTile
+              icon={<Clock className="h-4 w-4" />}
+              label="Response Time"
+              value={formatResponseTime(avgResponseTime ?? domain.last_response_time_ms)}
+            />
+            <MetricTile
+              icon={<Clock className="h-4 w-4" />}
+              label="Last Checked"
+              value={domain.last_checked_at ? formatTimestampShort(domain.last_checked_at, timeZone) : 'Never'}
+              valueColor="text-slate-200 text-xs"
+            />
+          </div>
+
+          {/* 4 Independent Layer Uptime & Health Metrics */}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <MetricTile
+              icon={<Wifi className="h-4 w-4" />}
+              label="Network Availability"
+              value={`${layerMetrics.networkAvailabilityPct}%`}
+              valueColor={layerMetrics.networkAvailabilityPct >= 95 ? 'text-accent-400' : layerMetrics.networkAvailabilityPct >= 80 ? 'text-warning-400' : 'text-error-400'}
+            />
+            <MetricTile
+              icon={<Activity className="h-4 w-4" />}
+              label="HTTP Success Rate"
+              value={`${layerMetrics.httpSuccessRatePct}%`}
+              valueColor={layerMetrics.httpSuccessRatePct >= 95 ? 'text-accent-400' : layerMetrics.httpSuccessRatePct >= 70 ? 'text-warning-400' : 'text-error-400'}
+            />
+            <MetricTile
+              icon={<AlertCircle className="h-4 w-4" />}
+              label="Restricted Rate (401/403/429)"
+              value={`${layerMetrics.restrictedResponseRatePct}%`}
+              valueColor={layerMetrics.restrictedResponseRatePct === 0 ? 'text-slate-400' : 'text-amber-400'}
+            />
+            <MetricTile
               icon={<ShieldCheck className="h-4 w-4" />}
-              label="SSL"
+              label="SSL Health"
               value={sslState.daysLeft !== null ? `${sslState.badge} (${sslState.subtext})` : sslState.badge}
               valueColor={
                 sslState.kind === 'active'
@@ -302,6 +395,103 @@ export function DomainDetail({ domain, onClose, onDelete, onIntelUpdated, onDoma
                   : 'text-slate-400'
               }
             />
+          </div>
+
+          {/* Latest Transition Screenshot Preview */}
+          {(latestShotUrl || domain.latest_screenshot_error) && (
+            <div className="mt-5 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+                  <Camera className="h-3.5 w-3.5 text-primary-400" />
+                  Latest Transition Screenshot
+                  {domain.latest_screenshot_event && (
+                    <span className="rounded bg-primary-500/15 px-1.5 py-0.5 text-[10px] uppercase text-primary-300">
+                      {domain.latest_screenshot_event}
+                    </span>
+                  )}
+                </div>
+                {domain.latest_screenshot_at && (
+                  <span className="text-[11px] text-slate-500">
+                    {formatTimestampShort(domain.latest_screenshot_at, timeZone)} {timeZone.id}
+                  </span>
+                )}
+              </div>
+              {latestShotUrl ? (
+                <a
+                  href={latestShotUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-3 block overflow-hidden rounded-lg border border-slate-800"
+                >
+                  <img
+                    src={latestShotUrl}
+                    alt={`Latest snapshot for ${domain.name}`}
+                    className="max-h-56 w-full object-cover object-top"
+                  />
+                </a>
+              ) : (
+                <p className="mt-2 text-xs text-slate-400">
+                  Screenshot status: {domain.latest_screenshot_status ?? 'unavailable'} — {domain.latest_screenshot_error}
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Optional Custom Health-Check URL & Request Headers */}
+          <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/40 p-4">
+            <button
+              type="button"
+              onClick={() => setShowMonitorCfg((v) => !v)}
+              className="flex w-full items-center justify-between text-xs font-semibold text-slate-300 hover:text-white"
+            >
+              <span className="flex items-center gap-1.5">
+                <SlidersHorizontal className="h-3.5 w-3.5 text-primary-400" />
+                Health-Check Endpoint &amp; Custom Headers (Optional)
+              </span>
+              <span className="text-[11px] text-slate-500">
+                {domain.health_check_url ? 'Custom URL configured' : showMonitorCfg ? 'Hide' : 'Configure'}
+              </span>
+            </button>
+            {showMonitorCfg && (
+              <form onSubmit={handleSaveMonitorConfig} className="mt-3 space-y-3">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                    Custom Health-Check URL (optional, defaults to {domain.url})
+                  </label>
+                  <input
+                    type="url"
+                    value={healthCheckUrlDraft}
+                    onChange={(e) => setHealthCheckUrlDraft(e.target.value)}
+                    placeholder={`https://${domain.name}/health`}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-primary-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                    Legitimate Custom Request Headers (JSON object, optional)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={customHeadersDraft}
+                    onChange={(e) => setCustomHeadersDraft(e.target.value)}
+                    placeholder={'{\n  "Accept": "text/html,application/xhtml+xml"\n}'}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-primary-500"
+                  />
+                </div>
+                {cfgAck && (
+                  <p className={`text-xs ${cfgAck.ok ? 'text-accent-400' : 'text-error-400'}`}>
+                    {cfgAck.text}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  disabled={cfgSaving}
+                  className="rounded-lg bg-primary-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+                >
+                  {cfgSaving ? 'Saving...' : 'Save Monitor Settings'}
+                </button>
+              </form>
+            )}
           </div>
 
           {/* Domain-specific alert email */}

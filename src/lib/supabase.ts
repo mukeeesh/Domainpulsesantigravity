@@ -140,6 +140,15 @@ export interface Domain {
   last_failure_at?: string | null;
   downtime_started_at?: string | null;
   last_error?: string | null;
+  network_status?: 'ONLINE' | 'OFFLINE' | 'UNKNOWN' | null;
+  http_status_label?: 'UP' | 'REDIRECTED' | 'RESTRICTED' | 'DEGRADED' | 'RATE_LIMITED' | 'SERVER_ERROR' | 'DOWN' | 'SSL_ERROR' | 'UNKNOWN' | null;
+  latest_screenshot_path?: string | null;
+  latest_screenshot_at?: string | null;
+  latest_screenshot_status?: string | null;
+  latest_screenshot_event?: string | null;
+  latest_screenshot_error?: string | null;
+  health_check_url?: string | null;
+  custom_headers?: Record<string, string> | null;
   created_at: string;
 }
 
@@ -147,6 +156,8 @@ export interface Check {
   id: string;
   domain_id: string;
   status: DomainStatus;
+  network_status?: string | null;
+  http_status_label?: string | null;
   transport_status?: DomainTransportStatus | null;
   health_status?: DomainHealthStatus | null;
   previous_status?: string | null;
@@ -396,6 +407,7 @@ export type EmailDeliveryStatus =
   | 'delivered'
   | 'bounced'
   | 'failed'
+  | 'retry_scheduled'
   | 'not_configured'
   | 'disabled'
   | 'pending';
@@ -413,12 +425,20 @@ export interface EmailAlert {
   new_status: string | null;
   subject?: string | null;
   recipient?: string | null;
+  sender_email?: string | null;
   provider?: string | null;
   provider_message_id?: string | null;
+  provider_response?: Record<string, unknown> | null;
   sent_ok: boolean;
   delivery_status?: EmailDeliveryStatus;
   retry_count?: number;
   last_attempt_at?: string | null;
+  accepted_at?: string | null;
+  delivered_at?: string | null;
+  bounced_at?: string | null;
+  failed_at?: string | null;
+  next_retry_at?: string | null;
+  permanent_failure?: boolean;
   error: string | null;
   created_at: string;
 }
@@ -451,6 +471,11 @@ export interface MonitoringIncident {
   screenshot_status: 'pending' | 'retry_scheduled' | 'captured' | 'error_page_captured' | 'failed' | 'unavailable';
   screenshot_captured_at: string | null;
   screenshot_error: string | null;
+  recovery_screenshot_path?: string | null;
+  recovery_screenshot_provider?: string | null;
+  recovery_screenshot_status?: 'pending' | 'retry_scheduled' | 'captured' | 'error_page_captured' | 'failed' | 'unavailable' | null;
+  recovery_screenshot_captured_at?: string | null;
+  recovery_screenshot_error?: string | null;
   last_good_screenshot_path: string | null;
   last_good_screenshot_at: string | null;
   downtime_email_sent: boolean;
@@ -656,6 +681,22 @@ export interface BrandWatchDomain {
   email_error: string | null;
   first_seen: string;
   last_seen: string;
+}
+
+export interface EmailProviderConfig {
+  id: number;
+  provider: string;
+  from_email: string | null;
+  sender_domain: string | null;
+  domain_verified: boolean;
+  domain_status: string;
+  webhook_configured: boolean;
+  last_accepted_at: string | null;
+  last_delivered_at: string | null;
+  last_failed_at: string | null;
+  last_error: string | null;
+  domains_snapshot: Array<{ name: string; status: string; region?: string }> | null;
+  updated_at: string;
 }
 
 export interface BrandWatchRun {

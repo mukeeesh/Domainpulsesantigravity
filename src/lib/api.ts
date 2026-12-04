@@ -1,4 +1,4 @@
-import { supabase, type AdminAuditLog, type Domain, type DomainIntel, type DomainStatusTransition, type BrandAbuseAlert, type CveFinding, type BrandKeyword, type BrandWatchDomain, type BrandWatchRun, type SupportTicket, type TicketMessage, type TicketPriority, type TicketStatus, type EmailAlert, type MonitoringIncident, type IncidentEvent, type FounderProfile, type Profile, type MembershipStatus, type ScreenshotProviderConfig, type ApiVoidProviderConfig } from '@/lib/supabase';
+import { supabase, type AdminAuditLog, type Domain, type DomainIntel, type DomainStatusTransition, type BrandAbuseAlert, type CveFinding, type BrandKeyword, type BrandWatchDomain, type BrandWatchRun, type SupportTicket, type TicketMessage, type TicketPriority, type TicketStatus, type EmailAlert, type EmailProviderConfig, type MonitoringIncident, type IncidentEvent, type FounderProfile, type Profile, type MembershipStatus, type ScreenshotProviderConfig, type ApiVoidProviderConfig } from '@/lib/supabase';
 import { normalizeUrl, normalizeDomainName } from '@/lib/format';
 
 export function userFacingError(error: unknown, fallback = 'Something went wrong. Please try again.'): string {
@@ -253,6 +253,50 @@ export async function updateDomainAlertEmail(domainId: string, alertEmail: strin
   const { data, error } = await supabase
     .from('domains')
     .update({ alert_email: normalized })
+    .eq('id', domainId)
+    .eq('user_id', user.id)
+    .select()
+    .single();
+  if (error) throw error;
+  return data as Domain;
+}
+
+export async function updateDomainMonitorConfig(
+  domainId: string,
+  params: { health_check_url?: string | null; custom_headers?: Record<string, string> | null },
+): Promise<Domain> {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) throw new Error('Please sign in again to update monitoring configuration.');
+
+  let normalizedUrl: string | null = params.health_check_url?.trim() || null;
+  if (normalizedUrl) {
+    if (!/^https?:\/\//i.test(normalizedUrl)) normalizedUrl = `https://${normalizedUrl}`;
+    try {
+      const parsed = new URL(normalizedUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Custom health-check URL must use http:// or https://');
+      }
+      normalizedUrl = parsed.toString();
+    } catch {
+      throw new Error('Enter a valid custom health-check URL.');
+    }
+  }
+
+  const sanitizedHeaders: Record<string, string> = {};
+  if (params.custom_headers) {
+    for (const [k, v] of Object.entries(params.custom_headers)) {
+      const key = k.trim();
+      const val = String(v ?? '').trim();
+      if (key && val) sanitizedHeaders[key] = val;
+    }
+  }
+
+  const { data, error } = await supabase
+    .from('domains')
+    .update({
+      health_check_url: normalizedUrl,
+      custom_headers: Object.keys(sanitizedHeaders).length > 0 ? sanitizedHeaders : null,
+    })
     .eq('id', domainId)
     .eq('user_id', user.id)
     .select()
@@ -1053,11 +1097,50 @@ export async function setAlertEmail(email: string | null): Promise<void> {
   if (error) throw error;
 }
 
+export interface ResendConfigDiagnostic {
+  provider: 'resend';
+  api_key_configured: boolean;
+  webhook_secret_configured: boolean;
+  from_email: string | null;
+  using_default_onboarding: boolean;
+  sender_domain: string | null;
+  domain_verified: boolean;
+  domain_status: string;
+  domains: Array<{ name: string; status: string; region?: string }>;
+  diagnostic_error: string | null;
+  webhook_url: string;
+  db_config?: EmailProviderConfig | null;
+}
+
+export async function fetchResendConfigStatus(): Promise<ResendConfigDiagnostic> {
+  const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/email-test`;
+  const [edgeRes, dbRes] = await Promise.all([
+    fetchEdgeWithAuth(url, {
+      method: 'POST',
+      body: JSON.stringify({ mode: 'config_status' }),
+      timeoutMs: 15000,
+    }, true, 0),
+    supabase.from('email_provider_config').select('*').eq('id', 1).maybeSingle(),
+  ]);
+  if (!edgeRes.ok) {
+    throw new Error(await parseEdgeError(edgeRes, 'Failed to inspect email provider configuration'));
+  }
+  const json = await edgeRes.json() as ResendConfigDiagnostic;
+  return {
+    ...json,
+    db_config: (dbRes.data as EmailProviderConfig | null) ?? null,
+  };
+}
+
 export interface EmailTestResult {
   sent: boolean;
   delivery_status?: string;
   provider_message_id?: string | null;
+  sender_email?: string | null;
   recipient?: string;
+  domain_verified?: boolean;
+  domain_status?: string;
+  provider_response?: Record<string, unknown> | null;
   error: string | null;
 }
 
@@ -1079,7 +1162,11 @@ export async function sendTestAlertEmail(options?: { email?: string | null; doma
     sent: !!json.sent,
     delivery_status: json.delivery_status,
     provider_message_id: json.provider_message_id ?? null,
+    sender_email: json.sender_email ?? null,
     recipient: json.recipient,
+    domain_verified: json.domain_verified,
+    domain_status: json.domain_status,
+    provider_response: json.provider_response ?? null,
     error: json.error ?? null,
   };
 }

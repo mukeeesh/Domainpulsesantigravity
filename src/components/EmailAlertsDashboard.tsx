@@ -15,6 +15,8 @@ import {
   sendTestAlertEmail,
   retryEmailAlert,
   captureIncidentScreenshotNow,
+  fetchResendConfigStatus,
+  type ResendConfigDiagnostic,
 } from '@/lib/api';
 import type { DomainStatusTransition, EmailAlert, EmailDeliveryStatus, MonitoringIncident, IncidentEvent } from '@/lib/supabase';
 import { useApp } from '@/lib/theme';
@@ -24,7 +26,17 @@ import { getHttpStatusBadgeStyle } from '@/lib/domainStatus';
 type SectionTab = 'overview' | 'incidents' | 'screenshots' | 'notifications' | 'history';
 type CategoryFilter = 'all' | 'downtime' | 'recovery' | 'additions' | 'threat' | 'ssl' | 'failed';
 type DateFilter = 'all' | '24h' | '7d' | '30d';
-type DeliveryFilter = 'all' | 'accepted' | 'delivered' | 'bounced' | 'failed' | 'not_configured' | 'disabled';
+type DeliveryFilter =
+  | 'all'
+  | 'pending'
+  | 'queued'
+  | 'accepted'
+  | 'delivered'
+  | 'bounced'
+  | 'failed'
+  | 'retry_scheduled'
+  | 'not_configured'
+  | 'disabled';
 
 const ALERT_TYPE_LABELS: Record<string, string> = {
   domain_added: 'Domain Added',
@@ -42,13 +54,14 @@ const ALERT_TYPE_LABELS: Record<string, string> = {
 
 const DELIVERY_LABELS: Record<EmailDeliveryStatus, string> = {
   queued: 'Queued',
-  accepted: 'Accepted by Provider',
-  delivered: 'Delivered',
+  accepted: 'Accepted (Awaiting Webhook)',
+  delivered: 'Delivered (Confirmed)',
   bounced: 'Bounced',
   failed: 'Failed',
-  not_configured: 'Not configured',
+  retry_scheduled: 'Retry Scheduled',
+  not_configured: 'Not Configured',
   disabled: 'Disabled',
-  pending: 'Queued',
+  pending: 'Pending',
 };
 
 const SCREENSHOT_PROVIDER_LABELS: Record<string, string> = {
@@ -62,10 +75,9 @@ function formatFailureReasonDisplay(inc: MonitoringIncident): {
   label: string;
 } {
   const raw = (inc.failure_reason ?? '').trim();
-  const is4xx = inc.http_status !== null && inc.http_status >= 400 && inc.http_status < 500;
   const isReclassified =
     inc.status === 'RESOLVED' &&
-    (/HTTP 4xx proves server is reachable|reclassified from downtime/i.test(raw) || is4xx);
+    /reclassified from downtime/i.test(raw);
   if (isReclassified) {
     return {
       reclassified4xx: true,
@@ -77,7 +89,7 @@ function formatFailureReasonDisplay(inc: MonitoringIncident): {
   return {
     reclassified4xx: false,
     label: inc.http_status !== null
-      ? `HTTP ${inc.http_status}${raw ? ` — ${raw}` : ''}`
+      ? `HTTP ${inc.http_status}${raw && !raw.startsWith(`HTTP ${inc.http_status}`) ? ` — ${raw}` : ''}`
       : raw || 'Connection failure',
   };
 }
@@ -90,11 +102,25 @@ function formatTransitionDisplay(inc: MonitoringIncident): {
   const prevPart = inc.previous_http_status !== null && inc.previous_http_status !== undefined
     ? `${prevStatus} (HTTP ${inc.previous_http_status})`
     : prevStatus;
-  const is4xx = inc.http_status !== null && inc.http_status >= 400 && inc.http_status < 500;
-  const endState = inc.status === 'OPEN'
-    ? (inc.new_status ?? 'DOWN')
-    : is4xx
-    ? `REACHABLE (HTTP ${inc.http_status})`
+  const code = inc.http_status;
+  if (inc.status === 'OPEN') {
+    if (code === 401 || code === 403) {
+      return { prevPart, endState: `RESTRICTED (HTTP ${code})` };
+    }
+    if (code === 429) {
+      return { prevPart, endState: 'RATE LIMITED (HTTP 429)' };
+    }
+    if (code !== null && code >= 400 && code < 500) {
+      return { prevPart, endState: `DEGRADED (HTTP ${code})` };
+    }
+    if (code !== null && code >= 500) {
+      return { prevPart, endState: `SERVER ERROR (HTTP ${code})` };
+    }
+    return { prevPart, endState: inc.new_status ?? 'DOWN' };
+  }
+  const recCode = inc.recovery_http_status;
+  const endState = recCode !== null && recCode !== undefined
+    ? `RECOVERED (HTTP ${recCode})`
     : 'RECOVERED';
   return { prevPart, endState };
 }
@@ -130,7 +156,7 @@ function matchesCategory(alert: EmailAlert, cat: CategoryFilter): boolean {
   if (cat === 'ssl') return t === 'ssl_expiry' || t === 'ssl_expired';
   if (cat === 'failed') {
     const s = getEffectiveDeliveryStatus(alert);
-    return s === 'failed' || s === 'bounced' || s === 'not_configured';
+    return s === 'failed' || s === 'bounced' || s === 'not_configured' || s === 'retry_scheduled';
   }
   return true;
 }
@@ -146,14 +172,21 @@ function DeliveryBadge({ status, title }: { status: EmailDeliveryStatus; title?:
   }
   if (status === 'accepted') {
     return (
-      <span title={title ?? 'Accepted by Resend for delivery'} className="inline-flex items-center gap-1 rounded-md bg-primary-500/15 px-2 py-0.5 text-[11px] font-semibold text-primary-400">
+      <span title={title ?? 'Accepted by Resend API; awaiting webhook delivery confirmation'} className="inline-flex items-center gap-1 rounded-md bg-primary-500/15 px-2 py-0.5 text-[11px] font-semibold text-primary-400">
         <CheckCircle2 className="h-3 w-3" /> {label}
       </span>
     );
   }
-  if (status === 'queued' || status === 'pending') {
+  if (status === 'queued' || status === 'pending' || status === 'retry_scheduled') {
     return (
-      <span title={title} className="inline-flex items-center gap-1 rounded-md bg-slate-500/15 px-2 py-0.5 text-[11px] font-semibold text-slate-400">
+      <span
+        title={title}
+        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+          status === 'retry_scheduled'
+            ? 'bg-amber-500/15 text-amber-400'
+            : 'bg-slate-500/15 text-slate-400'
+        }`}
+      >
         <Clock className="h-3 w-3" /> {label}
       </span>
     );
@@ -206,17 +239,20 @@ export function EmailAlertsDashboard({
   const [retryingScreenshotId, setRetryingScreenshotId] = useState<string | null>(null);
   const [selectedIncident, setSelectedIncident] = useState<MonitoringIncident | null>(null);
   const [previewUrl, setPreviewUrl] = useState<{ url: string; title: string; filename: string } | null>(null);
+  const [resendDiag, setResendDiag] = useState<ResendConfigDiagnostic | null>(null);
+  const [providerModalAlert, setProviderModalAlert] = useState<EmailAlert | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [settings, alertRows, incRows, eventRows, transitionRows] = await Promise.all([
+      const [settings, alertRows, incRows, eventRows, transitionRows, diagRes] = await Promise.all([
         getAlertSettings(),
         fetchEmailAlerts(adminMode),
         fetchMonitoringIncidents(adminMode),
         fetchIncidentEvents(undefined, adminMode),
         fetchDomainTransitions(adminMode),
+        fetchResendConfigStatus().catch(() => null),
       ]);
 
       setAlertsEnabled(settings.enabled);
@@ -226,6 +262,7 @@ export function EmailAlertsDashboard({
       setIncidents(incRows);
       setEvents(eventRows);
       setTransitions(transitionRows);
+      setResendDiag(diagRes);
 
       if (initialIncidentRef) {
         const match = incRows.find((i) => i.incident_ref === initialIncidentRef);
@@ -236,6 +273,7 @@ export function EmailAlertsDashboard({
       for (const inc of incRows) {
         if (inc.screenshot_path) paths.add(inc.screenshot_path);
         if (inc.last_good_screenshot_path) paths.add(inc.last_good_screenshot_path);
+        if (inc.recovery_screenshot_path) paths.add(inc.recovery_screenshot_path);
       }
       if (paths.size > 0) {
         const entries = await Promise.all(
@@ -377,17 +415,21 @@ export function EmailAlertsDashboard({
   }, [alerts]);
 
   const effectiveRecipient = recipientDraft.trim() || accountEmail || 'Not configured';
-  const lastSentAlert = useMemo(
+  const lastAcceptedAlert = useMemo(
     () => alerts.find((a) => {
       const s = getEffectiveDeliveryStatus(a);
       return s === 'accepted' || s === 'delivered';
     }) ?? null,
     [alerts],
   );
+  const lastDeliveredAlert = useMemo(
+    () => alerts.find((a) => getEffectiveDeliveryStatus(a) === 'delivered') ?? null,
+    [alerts],
+  );
   const lastFailedAlert = useMemo(
     () => alerts.find((a) => {
       const s = getEffectiveDeliveryStatus(a);
-      return s === 'failed' || s === 'bounced';
+      return s === 'failed' || s === 'bounced' || s === 'not_configured' || s === 'retry_scheduled';
     }) ?? null,
     [alerts],
   );
@@ -464,8 +506,9 @@ export function EmailAlertsDashboard({
               const dStatus = getEffectiveDeliveryStatus(a);
               const typeLabel = ALERT_TYPE_LABELS[a.alert_type] ?? a.alert_type;
               const subject = a.subject || `${typeLabel}${a.domain_name ? ` — ${a.domain_name}` : ''}`;
-              const canRetry = dStatus === 'failed' || dStatus === 'bounced' || dStatus === 'not_configured';
-              const canSync = dStatus === 'accepted' && Boolean(a.provider_message_id);
+              const canRetry = dStatus === 'failed' || dStatus === 'bounced' || dStatus === 'not_configured' || dStatus === 'retry_scheduled';
+              const canSync = (dStatus === 'accepted' || dStatus === 'delivered') && Boolean(a.provider_message_id);
+              const senderDisplay = a.sender_email || resendDiag?.from_email || 'onboarding@resend.dev';
               const providerResponse = a.provider_message_id
                 ? `Resend ID: ${a.provider_message_id.slice(0, 14)}…`
                 : a.error
@@ -477,6 +520,9 @@ export function EmailAlertsDashboard({
                 <tr key={a.id} className="dark:bg-slate-900/50 bg-white">
                   <td className="px-4 py-3 text-xs max-w-xs">
                     <div className="font-medium dark:text-white text-slate-900 truncate">{a.recipient ?? '—'}</div>
+                    <div className="truncate text-[10px] dark:text-slate-500 text-slate-400" title={`From: ${senderDisplay}`}>
+                      From: {senderDisplay}
+                    </div>
                     <div className="mt-0.5 truncate text-[11px] dark:text-slate-400 text-slate-500" title={subject}>{subject}</div>
                   </td>
                   <td className="px-4 py-3 text-xs">
@@ -511,30 +557,40 @@ export function EmailAlertsDashboard({
                     <DeliveryBadge status={dStatus} title={a.error ?? (a.provider_message_id ? `Provider ID: ${a.provider_message_id}` : undefined)} />
                   </td>
                   <td className="px-4 py-3 text-right text-xs whitespace-nowrap">
-                    {canRetry && (
+                    <div className="inline-flex items-center justify-end gap-1.5">
+                      {canRetry && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRetryOrSync(a.id, 'retry')}
+                          disabled={retryingAlertId === a.id}
+                          title={a.permanent_failure ? 'Permanent provider rejection — inspect configuration before retrying' : 'Retry failed email'}
+                          className="inline-flex items-center gap-1 rounded-md border border-primary-500/30 bg-primary-500/10 px-2 py-1 text-[11px] font-semibold text-primary-400 hover:bg-primary-500/20 disabled:opacity-50"
+                        >
+                          {retryingAlertId === a.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCw className="h-3 w-3" />}
+                          Retry Failed Email
+                        </button>
+                      )}
+                      {canSync && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRetryOrSync(a.id, 'sync_status')}
+                          disabled={retryingAlertId === a.id}
+                          title="Check latest delivery status from Resend"
+                          className="inline-flex items-center gap-1 rounded-md border dark:border-slate-700 border-slate-300 px-2 py-1 text-[11px] font-medium dark:text-slate-300 text-slate-600 hover:bg-slate-800/40 disabled:opacity-50"
+                        >
+                          {retryingAlertId === a.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                          Verify
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => void handleRetryOrSync(a.id, 'retry')}
-                        disabled={retryingAlertId === a.id}
-                        className="inline-flex items-center gap-1 rounded-md border border-primary-500/30 bg-primary-500/10 px-2 py-1 text-[11px] font-semibold text-primary-400 hover:bg-primary-500/20 disabled:opacity-50"
+                        onClick={() => setProviderModalAlert(a)}
+                        className="inline-flex items-center gap-1 rounded-md border dark:border-slate-700 border-slate-300 px-2 py-1 text-[11px] font-medium dark:text-slate-300 text-slate-600 hover:bg-slate-800/40"
                       >
-                        {retryingAlertId === a.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCw className="h-3 w-3" />}
-                        Retry
+                        <Eye className="h-3 w-3" />
+                        View Provider Response
                       </button>
-                    )}
-                    {canSync && (
-                      <button
-                        type="button"
-                        onClick={() => void handleRetryOrSync(a.id, 'sync_status')}
-                        disabled={retryingAlertId === a.id}
-                        title="Check latest delivery status from Resend"
-                        className="inline-flex items-center gap-1 rounded-md border dark:border-slate-700 border-slate-300 px-2 py-1 text-[11px] font-medium dark:text-slate-300 text-slate-600 hover:bg-slate-800/40 disabled:opacity-50"
-                      >
-                        {retryingAlertId === a.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
-                        Verify
-                      </button>
-                    )}
-                    {!canRetry && !canSync && <span className="dark:text-slate-600 text-slate-400">—</span>}
+                    </div>
                   </td>
                 </tr>
               );
@@ -658,6 +714,7 @@ export function EmailAlertsDashboard({
         {rows.map((inc) => {
           const liveShotUrl = inc.screenshot_path ? signedUrls[inc.screenshot_path] : null;
           const histShotUrl = inc.last_good_screenshot_path ? signedUrls[inc.last_good_screenshot_path] : null;
+          const recShotUrl = inc.recovery_screenshot_path ? signedUrls[inc.recovery_screenshot_path] : null;
           const displayUrl = liveShotUrl || histShotUrl;
           return (
             <div key={inc.id} className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4 space-y-3">
@@ -761,6 +818,36 @@ export function EmailAlertsDashboard({
                   </p>
                 </div>
               )}
+
+              {recShotUrl && (
+                <div className="mt-3 space-y-2 border-t dark:border-slate-800 border-slate-200 pt-3">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="inline-flex items-center gap-1 font-semibold text-accent-400">
+                      <CheckCircle2 className="h-3 w-3" /> Online Recovery Screenshot
+                    </span>
+                    {inc.recovery_screenshot_captured_at && (
+                      <span className="dark:text-slate-400 text-slate-500">
+                        {formatTimestamp(inc.recovery_screenshot_captured_at, timeZone)}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewUrl({
+                      url: recShotUrl,
+                      title: `${inc.domain_name} (${inc.incident_ref} Online Recovery)`,
+                      filename: `${inc.domain_name}-${inc.incident_ref}-online.png`,
+                    })}
+                    className="block w-full overflow-hidden rounded-xl border border-accent-500/30"
+                  >
+                    <img
+                      src={recShotUrl}
+                      alt={`Recovery screenshot for ${inc.domain_name} (${inc.incident_ref})`}
+                      className="w-full max-h-48 object-cover object-top transition-transform hover:scale-[1.01]"
+                    />
+                  </button>
+                </div>
+              )}
             </div>
           );
         })}
@@ -861,8 +948,8 @@ export function EmailAlertsDashboard({
         </button>
       </div>
 
-      {/* Membership + Notification Status Summary Cards */}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      {/* Provider, Sender, Recipient & Delivery Lifecycle Summary Cards */}
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
         <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">
             <span>Notification Status</span>
@@ -883,6 +970,18 @@ export function EmailAlertsDashboard({
 
         <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
           <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">
+            Provider &amp; Sender
+          </div>
+          <div className="mt-2 truncate text-xs font-bold dark:text-white text-slate-900" title={resendDiag?.from_email ?? 'onboarding@resend.dev'}>
+            {resendDiag?.from_email ?? 'Resend (Not Configured)'}
+          </div>
+          <p className={`mt-1 text-[11px] font-medium ${resendDiag?.domain_verified ? 'text-accent-400' : 'text-amber-400'}`}>
+            Resend · {resendDiag?.domain_verified ? 'Domain Verified' : `Domain: ${resendDiag?.domain_status ?? 'Checking'}`}
+          </p>
+        </div>
+
+        <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
+          <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">
             Recipient Email
           </div>
           <div className="mt-2 truncate text-sm font-semibold dark:text-white text-slate-900" title={effectiveRecipient}>
@@ -895,46 +994,87 @@ export function EmailAlertsDashboard({
 
         <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
           <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">
-            Provider Delivery
+            Last Provider Acceptance
           </div>
-          <div className="mt-2">
-            {lastSentAlert ? (
-              <DeliveryBadge status={getEffectiveDeliveryStatus(lastSentAlert)} />
-            ) : lastFailedAlert ? (
-              <DeliveryBadge status={getEffectiveDeliveryStatus(lastFailedAlert)} />
-            ) : (
-              <span className="text-xs font-medium dark:text-slate-400 text-slate-500">No dispatches recorded</span>
-            )}
+          <div className="mt-2 truncate text-xs font-semibold text-primary-400">
+            {lastAcceptedAlert ? formatTimestamp(lastAcceptedAlert.accepted_at ?? lastAcceptedAlert.created_at, timeZone) : 'None recorded'}
           </div>
-          <p className="mt-1 text-[11px] dark:text-slate-500 text-slate-400">
-            Provider: Resend HTTP API
+          <p className="mt-1 truncate text-[11px] dark:text-slate-500 text-slate-400" title={lastAcceptedAlert?.provider_message_id ?? undefined}>
+            {lastAcceptedAlert?.provider_message_id ? `ID: ${lastAcceptedAlert.provider_message_id.slice(0, 14)}…` : 'API acceptance ≠ delivery'}
           </p>
         </div>
 
         <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
           <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">
-            Last Notification Sent
+            Last Confirmed Delivery
           </div>
-          <div className="mt-2 truncate text-xs font-semibold dark:text-white text-slate-900">
-            {lastSentAlert ? `${formatTimestamp(lastSentAlert.created_at, timeZone)}` : 'None recorded'}
+          <div className="mt-2 truncate text-xs font-semibold text-accent-400">
+            {lastDeliveredAlert ? formatTimestamp(lastDeliveredAlert.delivered_at ?? lastDeliveredAlert.created_at, timeZone) : 'Not confirmed yet'}
           </div>
-          <p className="mt-1 truncate text-[11px] dark:text-slate-500 text-slate-400" title={lastSentAlert?.domain_name ?? undefined}>
-            {lastSentAlert ? `${ALERT_TYPE_LABELS[lastSentAlert.alert_type] ?? lastSentAlert.alert_type}${lastSentAlert.domain_name ? ` · ${lastSentAlert.domain_name}` : ''}` : 'Run a test or monitor check'}
+          <p className="mt-1 truncate text-[11px] dark:text-slate-500 text-slate-400">
+            {lastDeliveredAlert
+              ? `${ALERT_TYPE_LABELS[lastDeliveredAlert.alert_type] ?? lastDeliveredAlert.alert_type}`
+              : resendDiag?.webhook_secret_configured
+              ? 'Awaiting email.delivered webhook'
+              : 'Configure Resend webhook secret'}
           </p>
         </div>
 
         <div className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-4">
           <div className="text-[11px] font-semibold uppercase tracking-wide dark:text-slate-400 text-slate-500">
-            Last Failure
+            Last Failure &amp; Reason
           </div>
           <div className="mt-2 truncate text-xs font-semibold dark:text-error-400 text-error-600">
-            {lastFailedAlert ? formatTimestamp(lastFailedAlert.created_at, timeZone) : 'No failures'}
+            {lastFailedAlert ? formatTimestamp(lastFailedAlert.failed_at ?? lastFailedAlert.created_at, timeZone) : 'No failures'}
           </div>
           <p className="mt-1 truncate text-[11px] dark:text-slate-500 text-slate-400" title={lastFailedAlert?.error ?? undefined}>
             {lastFailedAlert?.error ?? 'All recorded dispatches healthy'}
           </p>
         </div>
       </div>
+
+      {/* Email Provider Diagnostic Banner */}
+      {resendDiag && (!resendDiag.domain_verified || !resendDiag.webhook_secret_configured || resendDiag.diagnostic_error) && (
+        <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-amber-300">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              Email Configuration Status: {!resendDiag.domain_verified ? 'Domain Verification Required (HTTP 403 Prevention)' : 'Webhook Signature Verification Incomplete'}
+            </div>
+            <a
+              href="https://resend.com/domains"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-400/40 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/20"
+            >
+              Verify Domain at resend.com/domains <ExternalLink className="h-3 w-3" />
+            </a>
+          </div>
+          <p className="dark:text-slate-300 text-slate-700 leading-relaxed">
+            {resendDiag.diagnostic_error ??
+              'External recipient delivery requires a verified sending domain and RESEND_FROM_EMAIL configured in Supabase Edge Function Secrets.'}
+          </p>
+          <div className="grid gap-2 pt-1 sm:grid-cols-3 text-[11px]">
+            <div className="rounded-lg dark:bg-slate-950/60 bg-white/70 px-3 py-2">
+              <span className="text-slate-400">Sender Domain:</span>{' '}
+              <span className="font-mono font-semibold dark:text-white text-slate-900">{resendDiag.sender_domain ?? 'resend.dev (testing only)'}</span>
+              <span className={`ml-1.5 font-semibold ${resendDiag.domain_verified ? 'text-accent-400' : 'text-error-400'}`}>
+                ({resendDiag.domain_status})
+              </span>
+            </div>
+            <div className="rounded-lg dark:bg-slate-950/60 bg-white/70 px-3 py-2">
+              <span className="text-slate-400">Webhook Secret:</span>{' '}
+              <span className={`font-semibold ${resendDiag.webhook_secret_configured ? 'text-accent-400' : 'text-amber-300'}`}>
+                {resendDiag.webhook_secret_configured ? 'Configured (Svix Verified)' : 'Missing RESEND_WEBHOOK_SECRET'}
+              </span>
+            </div>
+            <div className="rounded-lg dark:bg-slate-950/60 bg-white/70 px-3 py-2 truncate" title={resendDiag.webhook_url}>
+              <span className="text-slate-400">Webhook URL:</span>{' '}
+              <span className="font-mono dark:text-slate-200 text-slate-800">{resendDiag.webhook_url}</span>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Section 1: Alert Configuration */}
       <section className="rounded-2xl border dark:border-slate-800 dark:bg-slate-900/60 border-slate-200 bg-white p-5">
@@ -1109,11 +1249,14 @@ export function EmailAlertsDashboard({
             className="rounded-xl border dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 border-slate-300 bg-white px-3 py-2 text-xs font-medium outline-none focus:border-primary-500"
           >
             <option value="all">All delivery states</option>
-            <option value="accepted">Accepted</option>
-            <option value="delivered">Delivered</option>
+            <option value="pending">Pending</option>
+            <option value="queued">Queued</option>
+            <option value="accepted">Accepted (Awaiting Webhook)</option>
+            <option value="delivered">Delivered (Confirmed)</option>
+            <option value="retry_scheduled">Retry Scheduled</option>
             <option value="failed">Failed</option>
             <option value="bounced">Bounced</option>
-            <option value="not_configured">Not configured</option>
+            <option value="not_configured">Not Configured</option>
             <option value="disabled">Disabled</option>
           </select>
         </div>
@@ -1181,10 +1324,78 @@ export function EmailAlertsDashboard({
               ? signedUrls[selectedIncident.last_good_screenshot_path] ?? null
               : null
           }
+          recoverySignedUrl={
+            selectedIncident.recovery_screenshot_path
+              ? signedUrls[selectedIncident.recovery_screenshot_path] ?? null
+              : null
+          }
           capturingScreenshot={retryingScreenshotId === selectedIncident.id}
           onCaptureScreenshot={() => void handleCaptureScreenshot(selectedIncident)}
           onClose={() => setSelectedIncident(null)}
         />
+      )}
+
+      {providerModalAlert && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setProviderModalAlert(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-xl rounded-2xl border dark:border-slate-800 dark:bg-slate-900 border-slate-200 bg-white shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b dark:border-slate-800 border-slate-200 px-5 py-3.5">
+              <div>
+                <h3 className="text-sm font-bold dark:text-white text-slate-900">Provider Delivery Inspection</h3>
+                <p className="text-[11px] dark:text-slate-400 text-slate-500">
+                  {ALERT_TYPE_LABELS[providerModalAlert.alert_type] ?? providerModalAlert.alert_type} · {providerModalAlert.domain_name ?? 'Console'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setProviderModalAlert(null)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg dark:text-slate-400 dark:hover:bg-slate-800 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-2.5">
+                <DiagTile label="Provider" value={providerModalAlert.provider ?? 'resend'} />
+                <DiagTile label="Delivery State" value={DELIVERY_LABELS[getEffectiveDeliveryStatus(providerModalAlert)] ?? getEffectiveDeliveryStatus(providerModalAlert)} />
+                <DiagTile label="Sender" value={providerModalAlert.sender_email ?? resendDiag?.from_email ?? '—'} />
+                <DiagTile label="Recipient" value={providerModalAlert.recipient ?? '—'} />
+                <DiagTile label="Message ID" value={providerModalAlert.provider_message_id ?? 'None'} />
+                <DiagTile label="Permanent Failure" value={providerModalAlert.permanent_failure ? 'Yes (no auto-retry)' : 'No'} />
+                <DiagTile label="Accepted At" value={providerModalAlert.accepted_at ? formatTimestamp(providerModalAlert.accepted_at, timeZone) : '—'} />
+                <DiagTile label="Confirmed Delivered At" value={providerModalAlert.delivered_at ? formatTimestamp(providerModalAlert.delivered_at, timeZone) : '—'} />
+              </div>
+              {providerModalAlert.error && (
+                <div className="rounded-xl border border-error-500/30 bg-error-500/10 p-3 text-error-400">
+                  <div className="font-semibold">Actual Failure Reason</div>
+                  <p className="mt-1 break-words">{providerModalAlert.error}</p>
+                </div>
+              )}
+              <div>
+                <div className="mb-1 font-semibold dark:text-slate-300 text-slate-700">Raw Provider Payload</div>
+                <pre className="max-h-52 overflow-auto rounded-xl border dark:border-slate-800 dark:bg-slate-950 border-slate-200 bg-slate-50 p-3 font-mono text-[11px] dark:text-slate-300 text-slate-800">
+                  {JSON.stringify(
+                    providerModalAlert.provider_response ?? {
+                      provider: providerModalAlert.provider ?? 'resend',
+                      provider_message_id: providerModalAlert.provider_message_id ?? null,
+                      delivery_status: getEffectiveDeliveryStatus(providerModalAlert),
+                      error: providerModalAlert.error ?? null,
+                    },
+                    null,
+                    2,
+                  )}
+                </pre>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {previewUrl && (
@@ -1271,6 +1482,7 @@ function IncidentDetailModal({
   incident,
   adminMode,
   signedUrl,
+  recoverySignedUrl,
   capturingScreenshot,
   onCaptureScreenshot,
   onClose,
@@ -1278,6 +1490,7 @@ function IncidentDetailModal({
   incident: MonitoringIncident;
   adminMode: boolean;
   signedUrl: string | null;
+  recoverySignedUrl: string | null;
   capturingScreenshot: boolean;
   onCaptureScreenshot: () => void;
   onClose: () => void;
@@ -1442,6 +1655,33 @@ function IncidentDetailModal({
             ) : (
               <div className="rounded-xl border dark:border-slate-800 dark:bg-slate-950/60 border-slate-200 bg-slate-50 p-3 dark:text-slate-400 text-slate-600">
                 <strong>Screenshot Capture Failed</strong> ({incident.screenshot_status}) — {formatScreenshotFailureText(incident.screenshot_error)}
+              </div>
+            )}
+
+            {recoverySignedUrl && (
+              <div className="mt-4 space-y-2 border-t dark:border-slate-800 border-slate-200 pt-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="inline-flex items-center gap-1 font-semibold text-accent-400">
+                    <CheckCircle2 className="h-3.5 w-3.5" /> Online Recovery Screenshot
+                  </span>
+                  {incident.recovery_screenshot_captured_at && (
+                    <span className="text-[11px] dark:text-slate-400 text-slate-500">
+                      {formatTimestamp(incident.recovery_screenshot_captured_at, timeZone)} {timeZone.id}
+                    </span>
+                  )}
+                </div>
+                <img
+                  src={recoverySignedUrl}
+                  alt={`Online recovery screenshot for ${incident.domain_name}`}
+                  className="w-full rounded-xl border border-accent-500/30"
+                />
+                <a
+                  href={recoverySignedUrl}
+                  download={`${incident.domain_name}-${incident.incident_ref}-online.png`}
+                  className="inline-flex items-center gap-1 text-xs text-accent-400 hover:underline"
+                >
+                  <Download className="h-3.5 w-3.5" /> Download Recovery PNG
+                </a>
               </div>
             )}
           </div>

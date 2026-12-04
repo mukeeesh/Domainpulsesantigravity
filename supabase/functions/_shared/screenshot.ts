@@ -146,6 +146,7 @@ export async function safePublicHttpFetch(
   method: "GET" | "HEAD" = "GET",
   timeoutMs = 12000,
   maxRedirects = 5,
+  extraHeaders?: Record<string, string> | null,
 ): Promise<{
   response: Response | null;
   finalUrl: string;
@@ -167,13 +168,25 @@ export async function safePublicHttpFetch(
   let currentUrl = initialCheck.url;
   let dnsSummary = initialCheck.dnsSummary;
   let initialStatusCode: number | null = null;
+  const sanitizedHeaders: Record<string, string> = { ...BROWSER_HEADERS };
+  if (extraHeaders && typeof extraHeaders === "object") {
+    for (const [rawKey, rawVal] of Object.entries(extraHeaders)) {
+      const k = rawKey.trim();
+      const lower = k.toLowerCase();
+      if (!k || typeof rawVal !== "string") continue;
+      if (["host", "connection", "content-length", "transfer-encoding", "upgrade"].includes(lower)) continue;
+      if (/^[\w-]+$/.test(k)) {
+        sanitizedHeaders[k] = rawVal.slice(0, 500);
+      }
+    }
+  }
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const resp = await fetch(currentUrl, {
       method,
       redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
-      headers: BROWSER_HEADERS,
+      headers: sanitizedHeaders,
     });
 
     if (initialStatusCode === null) {

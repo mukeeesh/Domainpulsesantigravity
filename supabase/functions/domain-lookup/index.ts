@@ -4,6 +4,7 @@ import {
   fetchApiVoidParkedDomain,
   normalizeApiVoidHost,
 } from "../_shared/apivoid.ts";
+import { sendViaResend } from "../_shared/resend.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -1990,35 +1991,21 @@ Deno.serve(async (req: Request) => {
               if (!recipient) recipient = p?.alert_email?.trim() || p?.email?.trim() || null;
             }
             const subject = `[Brand Abuse] ${newAlerts.length} new finding${newAlerts.length === 1 ? "" : "s"} for ${rawDomainName}`;
-            if (resendKey && recipient && alertsEnabled) {
+            if (recipient && alertsEnabled) {
               try {
-                const from = Deno.env.get("RESEND_FROM_EMAIL") ?? "Domain Monitor <onboarding@resend.dev>";
                 const itemsHtml = newAlerts
                   .slice(0, 10)
                   .map((a) => `<li><strong>${a.matched_domain}</strong> (${a.abuse_type}, ${a.risk_severity})</li>`)
                   .join("");
-                const mailResp = await fetch("https://api.resend.com/emails", {
-                  method: "POST",
-                  headers: { Authorization: `Bearer ${resendKey}`, "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    from,
-                    to: [recipient],
-                    subject,
-                    html: `<div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px">
+                const sendRes = await sendViaResend({
+                  to: [recipient],
+                  subject,
+                  html: `<div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px">
                       <h2 style="color:#0f172a">Brand abuse alert: ${rawDomainName}</h2>
                       <p style="color:#334155;font-size:14px">New lookalike or impersonation findings detected in your console:</p>
                       <ul style="color:#334155;font-size:13px">${itemsHtml}</ul>
                     </div>`,
-                  }),
-                  signal: AbortSignal.timeout(8000),
                 });
-                let msgId: string | null = null;
-                if (mailResp.ok) {
-                  try {
-                    const m = await mailResp.json() as { id?: string };
-                    msgId = m?.id ?? null;
-                  } catch { /* ignore */ }
-                }
                 await supabase.from("email_alerts").insert({
                   user_id: typedDomain.user_id,
                   domain_id: domainId,
@@ -2026,12 +2013,17 @@ Deno.serve(async (req: Request) => {
                   alert_type: "brand_abuse",
                   subject,
                   recipient,
+                  sender_email: sendRes.fromEmail,
                   provider: "resend",
-                  provider_message_id: msgId,
-                  sent_ok: mailResp.ok,
-                  delivery_status: mailResp.ok ? "accepted" : "failed",
+                  provider_message_id: sendRes.messageId,
+                  provider_response: sendRes.providerResponse,
+                  sent_ok: sendRes.accepted,
+                  delivery_status: sendRes.status,
                   last_attempt_at: nowIso,
-                  error: mailResp.ok ? null : `Email API error ${mailResp.status}`,
+                  accepted_at: sendRes.accepted ? nowIso : null,
+                  failed_at: !sendRes.accepted ? nowIso : null,
+                  permanent_failure: sendRes.permanentFailure,
+                  error: sendRes.error,
                 });
               } catch { /* best-effort notification */ }
             } else if (!alertsEnabled && typedDomain.user_id) {

@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import { sendViaResend } from "../_shared/resend.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -164,9 +165,6 @@ function classify(
 }
 
 async function sendBrandWatchEmail(findings: WatchFinding[], runId: string): Promise<{ sent: boolean; error: string | null }> {
-  const resendKey = Deno.env.get("RESEND_API_KEY");
-  if (!resendKey) return { sent: false, error: "RESEND_API_KEY not configured" };
-
   const admin = createClient(Deno.env.get("SUPABASE_URL") as string, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") as string);
   const { data: setting } = await admin.from("app_settings").select("email").eq("id", "alert_email").maybeSingle();
   const recipient = (setting as { email: string | null } | null)?.email;
@@ -189,34 +187,14 @@ async function sendBrandWatchEmail(findings: WatchFinding[], runId: string): Pro
     </table>
     <p style="font-family:sans-serif;font-size:12px;color:#666">Run ID: ${runId}</p>`;
 
-  try {
-    const resp = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${resendKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        from: Deno.env.get("RESEND_FROM_EMAIL") ?? "Domain Monitor <onboarding@resend.dev>",
-        to: [recipient],
-        subject: `[Brand Watch] ${findings.length} new Morningstar-related domain(s)`,
-        html,
-      }),
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!resp.ok) {
-      const text = await resp.text();
-      let reason = `Email API error ${resp.status}`;
-      try {
-        const errJson = JSON.parse(text);
-        if (errJson?.message) reason += `: ${errJson.message}`;
-      } catch { /* keep base reason */ }
-      if (resp.status === 403) {
-        reason += " — verify your sending domain in Resend or set RESEND_FROM_EMAIL";
-      }
-      return { sent: false, error: reason };
-    }
-    return { sent: true, error: null };
-  } catch (err) {
-    return { sent: false, error: err instanceof Error ? err.message : String(err) };
-  }
+  const sendRes = await sendViaResend({
+    to: [recipient],
+    subject: `[Brand Watch] ${findings.length} new ${BRAND}-related domain(s)`,
+    html,
+    idempotencyHeaderKey: `brand-watch:${runId}`,
+  });
+
+  return { sent: sendRes.accepted, error: sendRes.error };
 }
 
 Deno.serve(async (req: Request) => {

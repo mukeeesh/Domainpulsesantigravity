@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { MoreVertical, Clock, Zap, ShieldCheck, ExternalLink, Building2, Calendar, ShieldAlert, ChevronDown, ChevronUp, Loader2, RefreshCw, ShieldOff, X, Tag, AlertTriangle } from 'lucide-react';
+import { MoreVertical, Clock, Zap, ShieldCheck, ExternalLink, Building2, Calendar, ShieldAlert, ChevronDown, ChevronUp, Loader2, RefreshCw, ShieldOff, X, Tag, AlertTriangle, Camera, Eye, Wifi, WifiOff } from 'lucide-react';
 import type { Domain, DomainIntel } from '@/lib/supabase';
-import { fetchDomainIntel, lookupDomainIntel } from '@/lib/api';
+import { fetchDomainIntel, getIncidentScreenshotSignedUrl, lookupDomainIntel } from '@/lib/api';
 import { formatRelativeTime, formatResponseTime, formatTimestampShort } from '@/lib/format';
 import { deriveSslDisplayState } from '@/lib/sslDisplay';
 import { deriveDomainMonitorPresentation, getHttpStatusBadgeStyle } from '@/lib/domainStatus';
@@ -29,6 +29,8 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
   const [intelLoading, setIntelLoading] = useState(false);
   const [intelError, setIntelError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [shotUrl, setShotUrl] = useState<string | null>(null);
+  const [shotPreviewOpen, setShotPreviewOpen] = useState(false);
   const autoLoadedRef = useRef(false);
   const domainRef = useRef(domain);
   domainRef.current = domain;
@@ -81,6 +83,24 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
     })();
     return () => { active = false; };
   }, [domain.id, domain.reputation_badge, domain.parked_checked_at, onIntelUpdated]);
+
+  useEffect(() => {
+    let active = true;
+    const path = domain.latest_screenshot_path?.trim();
+    if (!path) {
+      setShotUrl(null);
+      return;
+    }
+    (async () => {
+      try {
+        const signed = await getIncidentScreenshotSignedUrl(path);
+        if (active) setShotUrl(signed);
+      } catch {
+        if (active) setShotUrl(null);
+      }
+    })();
+    return () => { active = false; };
+  }, [domain.id, domain.latest_screenshot_path]);
 
   const executeIntelLookup = async (force = true) => {
     setIntelLoading(true);
@@ -345,6 +365,79 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
         </div>
       </div>
 
+      {/* Compact Network/HTTP Layer + Latest Transition Screenshot Strip */}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-slate-950/50 px-3 py-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1 font-semibold ${
+              monitor.networkStatus === 'ONLINE'
+                ? 'text-accent-400'
+                : monitor.networkStatus === 'OFFLINE'
+                ? 'text-error-400'
+                : 'text-slate-400'
+            }`}
+            title="Independent Network Connectivity (DNS + TCP/HTTP reachability)"
+          >
+            {monitor.networkStatus === 'OFFLINE' ? <WifiOff className="h-3 w-3" /> : <Wifi className="h-3 w-3" />}
+            Net: {monitor.networkStatus}
+          </span>
+          <span className="text-slate-600">·</span>
+          <span className={`font-semibold ${monitor.text}`} title={monitor.diagnosticNote ?? undefined}>
+            HTTP: {monitor.httpStatusLabel}
+          </span>
+        </div>
+        {shotUrl ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setShotPreviewOpen(true);
+            }}
+            className="inline-flex items-center gap-1 rounded bg-primary-500/15 px-2 py-0.5 font-semibold text-primary-300 hover:bg-primary-500/25"
+            title={`Captured on ${domain.latest_screenshot_event ?? 'transition'} transition`}
+          >
+            <Camera className="h-3 w-3" />
+            {domain.latest_screenshot_event === 'recovered'
+              ? 'Online Shot'
+              : domain.latest_screenshot_event === 'offline'
+              ? 'Offline Shot'
+              : 'Screenshot'}
+          </button>
+        ) : domain.latest_screenshot_error ? (
+          <span className="inline-flex items-center gap-1 text-slate-500" title={domain.latest_screenshot_error}>
+            <Camera className="h-3 w-3" /> Shot: {domain.latest_screenshot_status ?? 'pending'}
+          </span>
+        ) : null}
+      </div>
+
+      {shotUrl && (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            setShotPreviewOpen(true);
+          }}
+          className="mt-2.5 group/shot relative overflow-hidden rounded-xl border border-slate-800/80 bg-slate-950/60"
+        >
+          <img
+            src={shotUrl}
+            alt={`Latest transition screenshot for ${domain.name}`}
+            className="h-24 w-full object-cover object-top transition-transform duration-300 group-hover/shot:scale-[1.02]"
+          />
+          <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-slate-950/95 via-slate-950/70 to-transparent px-2.5 py-1.5 text-[10px] text-slate-200">
+            <span className="font-semibold uppercase tracking-wide">
+              {domain.latest_screenshot_event === 'recovered'
+                ? 'Recovered / Online Snapshot'
+                : domain.latest_screenshot_event === 'offline'
+                ? 'Offline / Alert Snapshot'
+                : 'Live Snapshot'}
+            </span>
+            <span className="inline-flex items-center gap-1 text-primary-300">
+              <Eye className="h-3 w-3" /> View
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Compact WHOIS + reputation strip */}
       <div className="mt-3 border-t border-slate-800/50 pt-3">
         {!intel && !intelLoading && !intelError && (
@@ -571,6 +664,49 @@ export function DomainCard({ domain, onClick, onToggle, onRefresh, onIntelUpdate
           onRescan={() => executeIntelLookup(true)}
           onClose={() => setShowRepModal(false)}
         />
+      )}
+
+      {shotPreviewOpen && shotUrl && createPortal(
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+          onClick={(e) => {
+            e.stopPropagation();
+            setShotPreviewOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-3xl overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+              <div>
+                <h4 className="text-sm font-semibold text-white">
+                  {domain.name} — {domain.latest_screenshot_event === 'recovered' ? 'Online Recovery Snapshot' : domain.latest_screenshot_event === 'offline' ? 'Offline Alert Snapshot' : 'Latest Website Snapshot'}
+                </h4>
+                {domain.latest_screenshot_at && (
+                  <p className="text-[11px] text-slate-400">
+                    Captured {formatTimestampShort(domain.latest_screenshot_at, timeZone)} {timeZone.id}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setShotPreviewOpen(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="max-h-[75vh] overflow-auto bg-slate-950 p-4">
+              <img
+                src={shotUrl}
+                alt={`Screenshot for ${domain.name}`}
+                className="w-full rounded-xl border border-slate-800"
+              />
+            </div>
+          </div>
+        </div>,
+        document.body,
       )}
 
       {showParkedModal && typeof document !== 'undefined' && createPortal(
